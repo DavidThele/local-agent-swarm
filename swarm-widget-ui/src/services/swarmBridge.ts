@@ -1,10 +1,15 @@
 import {
+  AgentIterationEvent,
   AgentNodeData,
   AnalyzerReport,
+  ChatTurn,
   CommandEvent,
-  HITLBlocker,
+  DEFAULT_THINKING_LEVELS,
+  OrchestrationMode,
+  RouterBackend,
   SessionSummary,
   SwarmSocketEvent,
+  ThinkingLevelsConfig,
 } from '../types/swarm';
 
 function shouldUseMockBridge(): boolean {
@@ -12,7 +17,6 @@ function shouldUseMockBridge(): boolean {
   const params = new URLSearchParams(window.location.search);
   if (params.get('live') === '1') return false;
   if (params.get('mock') === '1') return true;
-  // Running directly from FastAPI server (:8765) defaults to Live; Vite (:5173) defaults to Mock
   return window.location.port !== '8765';
 }
 
@@ -31,31 +35,46 @@ export const BACKEND_CONFIG = {
 };
 
 export type EventSubscriber = (event: SwarmSocketEvent) => void;
+export type ConnectionSubscriber = (connected: boolean) => void;
+
+export interface DeployOptions {
+  workspace_root?: string;
+  chat_id?: string;
+  orchestration_mode?: OrchestrationMode;
+  thinking_levels?: ThinkingLevelsConfig;
+  router_backend?: RouterBackend;
+  turn_id?: string;
+}
 
 export interface ISwarmBridge {
-  connect(onEvent: EventSubscriber): () => void;
+  connect(onEvent: EventSubscriber, onConnectionChange?: ConnectionSubscriber): () => void;
   fetchConfig(): Promise<{
     workspace_root: string;
     chroma_status: 'Connected' | 'Indexing' | 'Offline';
     connected_tools: string[];
+    default_router_backend?: RouterBackend;
+    default_thinking_levels?: Partial<ThinkingLevelsConfig>;
   }>;
   setWorkspace(workspaceRoot: string): Promise<{ workspace_root: string }>;
   pickWorkspace(): Promise<{ cancelled: boolean; workspace_root: string }>;
   listWorkspaceFiles(query?: string): Promise<string[]>;
   pickFiles(): Promise<{ cancelled: boolean; files: string[] }>;
+  uploadDroppedFile(filename: string, contentBase64: string): Promise<{ path: string; filename: string }>;
   createNewSession(): Promise<SessionSummary>;
   fetchSessions(): Promise<SessionSummary[]>;
   loadSession(chatId: string): Promise<{
     session: SessionSummary;
+    turns: ChatTurn[];
     agents: AgentNodeData[];
     logs: CommandEvent[];
+    agent_turns: AgentIterationEvent[];
     report?: AnalyzerReport;
   }>;
   deploySwarm(
     prompt: string,
     attachments: string[],
-    options?: { workspace_root?: string; chat_id?: string }
-  ): Promise<{ chat_id: string }>;
+    options?: DeployOptions
+  ): Promise<{ chat_id: string; turn_id?: string }>;
   runAnalyzer(chatId: string, userFeedback: string): Promise<AnalyzerReport>;
   resolveHitl(
     blockerId: string,
@@ -68,22 +87,68 @@ export interface ISwarmBridge {
 class LiveSwarmBridge implements ISwarmBridge {
   private ws: WebSocket | null = null;
   private subscribers: Set<EventSubscriber> = new Set();
+  private connectionSubscribers: Set<ConnectionSubscriber> = new Set();
+  private reconnectTimer: number | null = null;
+  private reconnectAttempts = 0;
+  private isConnected = false;
 
-  connect(onEvent: EventSubscriber): () => void {
-    this.subscribers.add(onEvent);
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
-      this.ws = new WebSocket(BACKEND_CONFIG.WS_URL);
-      this.ws.onmessage = (msg) => {
-        try {
-          const parsed: SwarmSocketEvent = JSON.parse(msg.data);
-          this.subscribers.forEach((sub) => sub(parsed));
-        } catch (err) {
-          console.error('[LiveSwarmBridge] Invalid WS payload:', err);
-        }
-      };
+  private notifyConnection(connected: boolean) {
+    this.isConnected = connected;
+    this.connectionSubscribers.forEach((cb) => cb(connected));
+  }
+
+  private openSocket() {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
     }
+    const ws = new WebSocket(BACKEND_CONFIG.WS_URL);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.reconnectAttempts = 0;
+      this.notifyConnection(true);
+    };
+
+    ws.onmessage = (msg) => {
+      try {
+        const parsed: SwarmSocketEvent = JSON.parse(msg.data);
+        this.subscribers.forEach((sub) => sub(parsed));
+      } catch (err) {
+        console.error('[LiveSwarmBridge] Invalid WS payload:', err);
+      }
+    };
+
+    ws.onclose = () => {
+      this.notifyConnection(false);
+      if (this.subscribers.size > 0) {
+        const delay = Math.min(8000, 600 * Math.pow(1.6, this.reconnectAttempts));
+        this.reconnectAttempts += 1;
+        this.reconnectTimer = window.setTimeout(() => this.openSocket(), delay);
+      }
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  connect(onEvent: EventSubscriber, onConnectionChange?: ConnectionSubscriber): () => void {
+    this.subscribers.add(onEvent);
+    if (onConnectionChange) {
+      this.connectionSubscribers.add(onConnectionChange);
+      onConnectionChange(this.isConnected);
+    }
+    this.openSocket();
+
     return () => {
       this.subscribers.delete(onEvent);
+      if (onConnectionChange) {
+        this.connectionSubscribers.delete(onConnectionChange);
+      }
+      if (this.subscribers.size === 0 && this.reconnectTimer !== null) {
+        window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
     };
   }
 
@@ -123,9 +188,17 @@ class LiveSwarmBridge implements ISwarmBridge {
     const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/workspace/pick-files`, {
       method: 'POST',
     });
-    if (!res.ok) {
-      throw new Error('File picker failed');
-    }
+    if (!res.ok) throw new Error('File picker failed');
+    return res.json();
+  }
+
+  async uploadDroppedFile(filename: string, contentBase64: string) {
+    const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/workspace/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename, content_base64: contentBase64 }),
+    });
+    if (!res.ok) throw new Error('Upload failed');
     return res.json();
   }
 
@@ -141,14 +214,22 @@ class LiveSwarmBridge implements ISwarmBridge {
 
   async loadSession(chatId: string) {
     const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/sessions/${chatId}`);
-    return res.json();
+    const data = await res.json();
+    return {
+      session: data.session,
+      turns: Array.isArray(data.turns) ? data.turns : [],
+      agents: Array.isArray(data.agents) ? data.agents : [],
+      logs: Array.isArray(data.logs) ? data.logs : [],
+      agent_turns: Array.isArray(data.agent_turns) ? data.agent_turns : [],
+      report: data.report,
+    };
   }
 
   async deploySwarm(
     prompt: string,
     attachments: string[],
-    options?: { workspace_root?: string; chat_id?: string }
-  ): Promise<{ chat_id: string }> {
+    options?: DeployOptions
+  ): Promise<{ chat_id: string; turn_id?: string }> {
     const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/swarm/deploy`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -157,6 +238,10 @@ class LiveSwarmBridge implements ISwarmBridge {
         attachments,
         workspace_root: options?.workspace_root,
         chat_id: options?.chat_id,
+        orchestration_mode: options?.orchestration_mode || 'quick',
+        thinking_levels: options?.thinking_levels,
+        router_backend: options?.router_backend,
+        turn_id: options?.turn_id,
       }),
     });
     return res.json();
@@ -220,6 +305,7 @@ class MockSwarmBridge implements ISwarmBridge {
   private subscribers: Set<EventSubscriber> = new Set();
   private timers: number[] = [];
   private mockWorkspaceRoot = '~/dev/local-swarm';
+  private turnCounter = 0;
 
   private mockSessions: SessionSummary[] = [
     {
@@ -234,7 +320,7 @@ class MockSwarmBridge implements ISwarmBridge {
     },
     {
       chat_id: 'chat_31b9c4',
-      title: 'Scrape Competitor Pricing Matrix via CDP',
+      title: 'Audit API Rate Limits & Caching',
       workspace_root: '~/dev/market-intel',
       overall_status: 'Failed',
       total_cost_usd: 0.19,
@@ -244,8 +330,9 @@ class MockSwarmBridge implements ISwarmBridge {
     },
   ];
 
-  connect(onEvent: EventSubscriber): () => void {
+  connect(onEvent: EventSubscriber, onConnectionChange?: ConnectionSubscriber): () => void {
     this.subscribers.add(onEvent);
+    onConnectionChange?.(true);
     return () => {
       this.subscribers.delete(onEvent);
     };
@@ -270,6 +357,8 @@ class MockSwarmBridge implements ISwarmBridge {
       workspace_root: this.mockWorkspaceRoot,
       chroma_status: 'Connected' as const,
       connected_tools: ['Zsh', 'FileIO', 'ChromeCDP', 'ChromaDB'],
+      default_router_backend: 'web' as RouterBackend,
+      default_thinking_levels: { ...DEFAULT_THINKING_LEVELS },
     };
   }
 
@@ -302,11 +391,16 @@ class MockSwarmBridge implements ISwarmBridge {
     return { cancelled: false, files: ['swarm_server.py'] };
   }
 
+  async uploadDroppedFile(filename: string) {
+    return { path: `/tmp/swarm_uploads/${filename}`, filename };
+  }
+
   async createNewSession(): Promise<SessionSummary> {
     this.clearTimers();
+    this.turnCounter = 0;
     return {
       chat_id: '',
-      title: 'New Session',
+      title: 'New Chat',
       workspace_root: this.mockWorkspaceRoot,
       overall_status: 'Idle',
       total_cost_usd: 0.0,
@@ -322,67 +416,113 @@ class MockSwarmBridge implements ISwarmBridge {
 
   async loadSession(chatId: string) {
     const found = this.mockSessions.find((s) => s.chat_id === chatId) || this.mockSessions[0];
+    const ok = found.overall_status === 'Success';
     return Promise.resolve({
       session: found,
+      turns: [
+        {
+          turn_id: 'turn_1',
+          turn_index: 1,
+          label: `1. ${found.title.slice(0, 28)}`,
+          user_prompt: found.title,
+          attachments: [],
+          orchestration_mode: 'full' as OrchestrationMode,
+          status: (ok ? 'completed' : 'failed') as 'completed' | 'failed',
+          assistant_response: ok
+            ? 'Refactored the auth middleware to rotate JWT signing keys cleanly and verified all 14 unit tests pass.\n\n```bash\npytest tests/auth/ -v\n# 14 passed in 0.84s\n```'
+            : 'Failed while connecting to the local Redis instance (`127.0.0.1:6379`). Start Redis and re-run.',
+          timestamp: found.timestamp,
+          cost_usd: found.total_cost_usd,
+          duration_sec: 12.4,
+          root_agent_id: 'main',
+        },
+      ],
       agents: [
         {
-          agent_id: 'orch_main',
+          agent_id: 'main',
           parent_id: null,
+          turn_id: 'turn_1',
           type: 'Main' as const,
-          status: (found.overall_status === 'Success' ? 'completed' : 'failed') as 'completed' | 'failed',
+          role_key: 'main_orchestrator',
+          thinking_level: 'High',
+          status: (ok ? 'completed' : 'failed') as 'completed' | 'failed',
           current_iteration: 4,
-          max_iterations: 30,
+          max_iterations: 100,
           cost_usd: 0.14,
           instructions: found.title,
-          dod: 'All unit tests pass and git working tree is clean.',
+          dod: 'All unit tests pass and working tree is clean.',
+          final_output: ok ? 'Refactored auth middleware and verified 14/14 tests.' : null,
         },
         {
           agent_id: 'sub_backend',
-          parent_id: 'orch_main',
+          parent_id: 'main',
+          turn_id: 'turn_1',
           type: 'Sub' as const,
-          status: (found.overall_status === 'Success' ? 'completed' : 'failed') as 'completed' | 'failed',
+          role_key: 'sub_orchestrator',
+          thinking_level: 'High',
+          status: (ok ? 'completed' : 'failed') as 'completed' | 'failed',
           current_iteration: 6,
-          max_iterations: 30,
+          max_iterations: 100,
           cost_usd: 0.16,
           instructions: 'Update token verification module and run pytest.',
           dod: 'pytest exits with code 0.',
+          final_output: ok ? 'Token verification module patched and tested.' : null,
         },
         {
           agent_id: 'worker_x9',
           parent_id: 'sub_backend',
+          turn_id: 'turn_1',
           type: 'Worker' as const,
-          status: (found.overall_status === 'Success' ? 'completed' : 'failed') as 'completed' | 'failed',
-          current_iteration: found.overall_status === 'Success' ? 5 : 10,
-          max_iterations: 10,
+          role_key: 'worker',
+          thinking_level: 'Medium',
+          status: (ok ? 'completed' : 'failed') as 'completed' | 'failed',
+          current_iteration: ok ? 5 : 10,
+          max_iterations: 50,
           cost_usd: 0.12,
           instructions: 'Execute pytest suite and patch JWT expiry bug.',
           dod: 'Zero test failures.',
-          error_line:
-            found.overall_status === 'Failed'
-              ? 'FATAL: ConnectionRefusedError: [Errno 61] Connect call failed (127.0.0.1, 6379)'
-              : undefined,
+          final_output: ok ? '14 passed in 0.84s.' : null,
+          error_line: ok
+            ? null
+            : 'ConnectionRefusedError: [Errno 61] Connect call failed (127.0.0.1, 6379)',
         },
       ],
       logs: [
         {
           id: 'log_1',
+          turn_id: 'turn_1',
+          iteration: 1,
           timestamp: '13:40:02',
-          agent_id: 'orch_main',
-          command_type: 'SearchDB' as const,
+          agent_id: 'main',
+          command_type: 'SearchDB',
           payload: '<SearchDB query="JWT auth middleware patterns" top_k="5" />',
           result_output: 'Found 3 semantic matches in AGENTS.md and skills/auth_flow.md',
         },
         {
           id: 'log_2',
+          turn_id: 'turn_1',
+          iteration: 2,
           timestamp: '13:40:09',
           agent_id: 'worker_x9',
-          command_type: 'Zsh' as const,
+          command_type: 'Zsh',
           payload: '<Zsh>pytest tests/auth/ -v</Zsh>',
-          result_output:
-            found.overall_status === 'Success'
-              ? '=== 14 passed in 0.84s ==='
-              : 'FATAL: ConnectionRefusedError: [Errno 61] Connect call failed (127.0.0.1, 6379)',
-          is_error: found.overall_status === 'Failed',
+          result_output: ok
+            ? '=== 14 passed in 0.84s ==='
+            : 'ConnectionRefusedError: [Errno 61] Connect call failed (127.0.0.1, 6379)',
+          is_error: !ok,
+        },
+      ],
+      agent_turns: [
+        {
+          id: 'main_iter_1',
+          turn_id: 'turn_1',
+          agent_id: 'main',
+          iteration: 1,
+          timestamp: '13:40:01',
+          raw_output: 'Searching memory for auth patterns before delegating to sub_backend.',
+          cost_usd: 0.04,
+          thinking_sec: 2.1,
+          commands_count: 1,
         },
       ],
     });
@@ -391,207 +531,239 @@ class MockSwarmBridge implements ISwarmBridge {
   async deploySwarm(
     prompt: string,
     attachments: string[],
-    options?: { workspace_root?: string; chat_id?: string }
-  ): Promise<{ chat_id: string }> {
+    options?: DeployOptions
+  ): Promise<{ chat_id: string; turn_id?: string }> {
     this.clearTimers();
+    this.turnCounter += 1;
     const chatId = options?.chat_id || `chat_${Math.random().toString(36).substring(2, 8)}`;
+    const turnId = options?.turn_id || `turn_${this.turnCounter}`;
+    const mode = options?.orchestration_mode || 'quick';
+    const shortLabel = `${this.turnCounter}. ${prompt.split(/\s+/).slice(0, 5).join(' ').slice(0, 32)}`;
 
     this.emit({
       type: 'SESSION_UPDATED',
       payload: {
         chat_id: chatId,
-        title: prompt.slice(0, 46) + (prompt.length > 46 ? '...' : ''),
+        title: this.turnCounter === 1 ? prompt.slice(0, 46) + (prompt.length > 46 ? '...' : '') : undefined,
         workspace_root: options?.workspace_root || this.mockWorkspaceRoot,
         overall_status: 'Running',
-        total_cost_usd: 0.02,
       },
     });
+
+    this.emit({
+      type: 'TURN_STARTED',
+      payload: {
+        turn_id: turnId,
+        turn_index: this.turnCounter,
+        label: shortLabel,
+        user_prompt: prompt,
+        attachments,
+        orchestration_mode: mode,
+        status: 'running',
+        assistant_response: '',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        cost_usd: 0,
+        root_agent_id: 'main',
+      },
+    });
+
+    const roleKey = mode === 'quick' ? 'quick_chat' : 'main_orchestrator';
+    const thinkingLevel = options?.thinking_levels?.[roleKey] || 'Medium';
 
     this.emit({
       type: 'AGENT_SPAWNED',
       payload: {
-        agent_id: 'orch_root',
+        agent_id: 'main',
         parent_id: null,
+        turn_id: turnId,
         type: 'Main',
+        role_key: roleKey,
+        thinking_level: thinkingLevel,
         status: 'booting',
         current_iteration: 1,
-        max_iterations: 30,
-        cost_usd: 0.02,
+        max_iterations: 100,
+        cost_usd: 0.01,
         instructions: prompt,
-        dod: 'Verify full build, pass tests, and commit schema migrations cleanly.',
+        dod: 'Answer clearly and verify any workspace changes.',
       },
     });
 
-    this.emit({
-      type: 'COMMAND_LOGGED',
-      payload: {
-        id: `cmd_${Date.now()}_1`,
-        timestamp: new Date().toLocaleTimeString(),
-        agent_id: 'orch_root',
-        command_type: 'SearchDB',
-        payload: `<SearchDB query="${prompt.slice(0, 32)}" collection="workspace_memory" />`,
-        result_output: `Retrieved 4 chunks from ~/.agents/chroma (Attachments: ${attachments.length})`,
-      },
-    });
+    if (mode === 'quick') {
+      this.schedule(700, () => {
+        this.emit({
+          type: 'AGENT_TURN',
+          payload: {
+            id: `iter_${Date.now()}_1`,
+            turn_id: turnId,
+            agent_id: 'main',
+            iteration: 1,
+            timestamp: new Date().toLocaleTimeString(),
+            raw_output: `Inspecting workspace context for: "${prompt}" (attachments: ${attachments.length}).`,
+            cost_usd: 0.012,
+            thinking_sec: 1.4,
+            commands_count: 1,
+          },
+        });
+        this.emit({
+          type: 'COMMAND_LOGGED',
+          payload: {
+            id: `cmd_${Date.now()}_1`,
+            turn_id: turnId,
+            iteration: 1,
+            timestamp: new Date().toLocaleTimeString(),
+            agent_id: 'main',
+            command_type: 'ReadFile',
+            payload: `<ReadFile path="${attachments[0] || 'README.md'}" />`,
+            result_output: 'Read 142 lines cleanly.',
+          },
+        });
+      });
 
-    this.schedule(1400, () => {
+      this.schedule(1600, () => {
+        const reply = `Here is a direct response in **Quick Chat** mode for:\n\n> ${prompt}\n\nI checked the workspace context${attachments.length ? ` and your ${attachments.length} attached file(s)` : ''}. No extra workers were needed for this step.`;
+        this.emit({
+          type: 'AGENT_UPDATED',
+          payload: {
+            agent_id: 'main',
+            turn_id: turnId,
+            status: 'completed',
+            current_iteration: 2,
+            cost_usd: 0.02,
+            final_output: reply,
+          },
+        });
+        this.emit({
+          type: 'TURN_COMPLETED',
+          payload: {
+            turn_id: turnId,
+            status: 'completed',
+            assistant_response: reply,
+            duration_sec: 1.6,
+          },
+        });
+        this.emit({
+          type: 'SESSION_UPDATED',
+          payload: { overall_status: 'Success', total_cost_usd: 0.02 },
+        });
+      });
+
+      return Promise.resolve({ chat_id: chatId, turn_id: turnId });
+    }
+
+    // Half or Full orchestration mock
+    this.schedule(900, () => {
       this.emit({
         type: 'AGENT_UPDATED',
-        payload: { agent_id: 'orch_root', status: 'waiting', current_iteration: 2, cost_usd: 0.05 },
+        payload: { agent_id: 'main', turn_id: turnId, status: 'waiting', current_iteration: 2, cost_usd: 0.03 },
       });
 
-      this.emit({
-        type: 'COMMAND_LOGGED',
-        payload: {
-          id: `cmd_${Date.now()}_2`,
-          timestamp: new Date().toLocaleTimeString(),
-          agent_id: 'orch_root',
-          command_type: 'SpawnAgent',
-          payload: `<SpawnAgent id="sub_api" role="SubOrchestrator" />\n<SpawnAgent id="sub_ui" role="SubOrchestrator" />\n<WaitForAgents ids="sub_api,sub_ui" />`,
-          result_output: 'Spawned 2 Sub-Orchestrator threads.',
-        },
-      });
+      if (mode === 'full') {
+        this.emit({
+          type: 'AGENT_SPAWNED',
+          payload: {
+            agent_id: `sub_api_${this.turnCounter}`,
+            parent_id: 'main',
+            turn_id: turnId,
+            type: 'Sub',
+            role_key: 'sub_orchestrator',
+            thinking_level: options?.thinking_levels?.sub_orchestrator || 'High',
+            status: 'executing',
+            current_iteration: 1,
+            max_iterations: 100,
+            cost_usd: 0.02,
+            instructions: 'Audit backend endpoints & run checks.',
+            dod: 'API integration tests pass.',
+          },
+        });
+      }
 
+      const workerParent = mode === 'full' ? `sub_api_${this.turnCounter}` : 'main';
       this.emit({
         type: 'AGENT_SPAWNED',
         payload: {
-          agent_id: 'sub_api',
-          parent_id: 'orch_root',
-          type: 'Sub',
+          agent_id: `worker_code_${this.turnCounter}`,
+          parent_id: workerParent,
+          turn_id: turnId,
+          type: 'Worker',
+          role_key: 'worker',
+          thinking_level: options?.thinking_levels?.worker || 'Medium',
           status: 'executing',
           current_iteration: 1,
-          max_iterations: 30,
-          cost_usd: 0.03,
-          instructions: 'Audit backend endpoints & database migrations.',
-          dod: 'Schema validated and API integration tests green.',
-        },
-      });
-
-      this.emit({
-        type: 'AGENT_SPAWNED',
-        payload: {
-          agent_id: 'sub_ui',
-          parent_id: 'orch_root',
-          type: 'Sub',
-          status: 'booting',
-          current_iteration: 1,
-          max_iterations: 30,
+          max_iterations: 50,
           cost_usd: 0.02,
-          instructions: 'Verify frontend bundle and E2E headless browser checks.',
-          dod: 'Zero TypeScript or console errors in Chrome CDP.',
+          instructions: 'Implement requested updates and verify build.',
+          dod: 'Zero TypeScript or test errors.',
         },
       });
     });
 
-    this.schedule(2900, () => {
+    this.schedule(2300, () => {
+      const reply = `Completed in **${mode === 'full' ? 'Full' : 'Half'} Orchestration** mode.\n\n- Delegated execution to worker agent(s)\n- Verified workspace changes with zero errors`;
       this.emit({
         type: 'AGENT_UPDATED',
-        payload: { agent_id: 'sub_api', status: 'waiting', current_iteration: 2, cost_usd: 0.06 },
-      });
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: 'sub_ui', status: 'waiting', current_iteration: 2, cost_usd: 0.05 },
-      });
-
-      this.emit({
-        type: 'AGENT_SPAWNED',
         payload: {
-          agent_id: 'worker_db9',
-          parent_id: 'sub_api',
-          type: 'Worker',
-          status: 'executing',
-          current_iteration: 2,
-          max_iterations: 10,
-          cost_usd: 0.04,
-          instructions: 'Run SQLite/Postgres migration scripts in Zsh.',
-          dod: 'Tables created and seeded.',
-        },
-      });
-
-      this.emit({
-        type: 'AGENT_SPAWNED',
-        payload: {
-          agent_id: 'worker_fs4',
-          parent_id: 'sub_api',
-          type: 'Worker',
-          status: 'executing',
+          agent_id: `worker_code_${this.turnCounter}`,
+          turn_id: turnId,
+          status: 'completed',
           current_iteration: 3,
-          max_iterations: 10,
-          cost_usd: 0.03,
-          instructions: 'Patch serializer types and write unit tests.',
-          dod: 'All serializer tests pass.',
-        },
-      });
-
-      this.emit({
-        type: 'AGENT_SPAWNED',
-        payload: {
-          agent_id: 'worker_cdp2',
-          parent_id: 'sub_ui',
-          type: 'Worker',
-          status: 'executing',
-          current_iteration: 1,
-          max_iterations: 10,
           cost_usd: 0.04,
-          instructions: 'Inspect DOM layout and verify OAuth login flow via Chrome CDP.',
-          dod: 'Dashboard renders cleanly.',
+          final_output: 'Changes applied and verified cleanly.',
         },
       });
-    });
-
-    this.schedule(4800, () => {
-      const blocker: HITLBlocker = {
-        blocker_id: 'blk_sec_01',
-        agent_id: 'worker_db9',
-        blocker_type: 'Security',
-        prompt_text: 'Command not in cmd_whitelist.md. Approve execution?',
-        command_preview: 'docker compose -f docker-compose.dev.yml down -v && ./scripts/reset_db.sh --force',
-        timestamp: new Date().toLocaleTimeString(),
-      };
-
+      if (mode === 'full') {
+        this.emit({
+          type: 'AGENT_UPDATED',
+          payload: {
+            agent_id: `sub_api_${this.turnCounter}`,
+            turn_id: turnId,
+            status: 'completed',
+            current_iteration: 2,
+            cost_usd: 0.03,
+            final_output: 'Sub-task verified.',
+          },
+        });
+      }
       this.emit({
-        type: 'COMMAND_LOGGED',
+        type: 'AGENT_UPDATED',
         payload: {
-          id: `cmd_${Date.now()}_4`,
-          timestamp: new Date().toLocaleTimeString(),
-          agent_id: 'worker_db9',
-          command_type: 'Zsh',
-          payload: `<Zsh>${blocker.command_preview}</Zsh>`,
-          result_output: '[SECURITY GREYLIST INTERCEPT] Execution paused awaiting user approval.',
-          is_error: true,
+          agent_id: 'main',
+          turn_id: turnId,
+          status: 'completed',
+          current_iteration: 3,
+          cost_usd: 0.05,
+          final_output: reply,
         },
       });
-
       this.emit({
-        type: 'HITL_REQUIRED',
-        payload: blocker,
+        type: 'TURN_COMPLETED',
+        payload: {
+          turn_id: turnId,
+          status: 'completed',
+          assistant_response: reply,
+          duration_sec: 2.3,
+        },
+      });
+      this.emit({
+        type: 'SESSION_UPDATED',
+        payload: { overall_status: 'Success', total_cost_usd: 0.12 },
       });
     });
 
-    return Promise.resolve({ chat_id: chatId });
+    return Promise.resolve({ chat_id: chatId, turn_id: turnId });
   }
 
   async runAnalyzer(chatId: string, userFeedback: string): Promise<AnalyzerReport> {
-    await new Promise((r) => setTimeout(r, 900));
+    await new Promise((r) => setTimeout(r, 700));
     const report: AnalyzerReport = {
       chat_id: chatId || 'chat_live',
       efficiency_score: '9/10',
-      bottlenecks:
-        'worker_db9 paused awaiting Zsh greylist approval. sub_ui spent 1 extra turn re-querying DOM selectors before caching.',
+      bottlenecks: 'Minimal overhead; worker completed in 3 iterations.',
       recommendations: userFeedback.trim()
-        ? `Incorporated user feedback ("${userFeedback.trim()}") and documented local database reset rules in AGENTS.md.`
-        : 'Added local docker-compose reset workflow and port mappings to AGENTS.md.',
-      modifications: [
-        {
-          type: 'UpdateAgentsMd',
-          target_file: 'AGENTS.md',
-          summary: 'Added local docker-compose reset workflow and port mappings.',
-          content:
-            '## Database Reset\nPrefer `./scripts/reset_db.sh --safe` to avoid volume wipes.',
-        },
-      ],
+        ? `Incorporated feedback ("${userFeedback.trim()}") into AGENTS.md.`
+        : 'Session ran cleanly with no redundant tool calls.',
+      modifications: [],
       cost_usd: 0.0042,
-      duration_sec: 1.8,
+      duration_sec: 1.4,
       user_feedback: userFeedback.trim() || undefined,
     };
     this.emit({ type: 'ANALYZER_REPORT', payload: report });
@@ -603,123 +775,28 @@ class MockSwarmBridge implements ISwarmBridge {
     agentId: string,
     resolution: { action: 'approve' | 'deny' | 'answer' | 'resume'; value?: string }
   ): Promise<void> {
-    this.emit({
-      type: 'HITL_RESOLVED',
-      payload: { blocker_id: blockerId, agent_id: agentId },
-    });
-
+    this.emit({ type: 'HITL_RESOLVED', payload: { blocker_id: blockerId, agent_id: agentId } });
     this.emit({
       type: 'COMMAND_LOGGED',
       payload: {
         id: `cmd_${Date.now()}_res`,
         timestamp: new Date().toLocaleTimeString(),
         agent_id: agentId,
-        command_type: 'Zsh',
-        payload: `<HITLResolution action="${resolution.action}" value="${resolution.value || ''}" />`,
-        result_output:
-          resolution.action === 'deny'
-            ? 'User denied command. Agent pivoting strategy...'
-            : 'User approved/answered. Resuming agent execution...',
+        command_type: 'HITL',
+        payload: `${resolution.action}${resolution.value ? `: ${resolution.value}` : ''}`,
+        result_output: resolution.action === 'deny' ? 'Denied by user.' : 'Approved by user.',
       },
-    });
-
-    this.schedule(1400, () => {
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: agentId, status: 'completed', current_iteration: 5, cost_usd: 0.08 },
-      });
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: 'worker_fs4', status: 'completed', current_iteration: 6, cost_usd: 0.07 },
-      });
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: 'worker_cdp2', status: 'completed', current_iteration: 4, cost_usd: 0.06 },
-      });
-    });
-
-    this.schedule(2600, () => {
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: 'sub_api', status: 'completed', current_iteration: 4, cost_usd: 0.09 },
-      });
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: 'sub_ui', status: 'completed', current_iteration: 3, cost_usd: 0.07 },
-      });
-      this.emit({
-        type: 'COMMAND_LOGGED',
-        payload: {
-          id: `cmd_${Date.now()}_done`,
-          timestamp: new Date().toLocaleTimeString(),
-          agent_id: 'orch_root',
-          command_type: 'MarkDone',
-          payload:
-            '<MarkDone><Summary>All backend migrations, serializer tests, and Chrome CDP checks completed cleanly with zero errors.</Summary></MarkDone>',
-          result_output:
-            '[STATUS_DONE] All backend migrations, serializer tests, and Chrome CDP checks completed cleanly with zero errors.',
-        },
-      });
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: { agent_id: 'orch_root', status: 'completed', current_iteration: 5, cost_usd: 0.11 },
-      });
-      this.emit({
-        type: 'SESSION_UPDATED',
-        payload: { overall_status: 'Success', total_cost_usd: 0.48 },
-      });
     });
   }
 
-  async cancelAgent(
-    agentId: string,
-    reason = 'Cancelled by user.'
-  ): Promise<{ cancelled_agent_ids: string[] }> {
-    const mockTree: Record<string, string[]> = {
-      orch_root: ['orch_root', 'sub_api', 'sub_ui', 'worker_db9', 'worker_fs4', 'worker_cdp2'],
-      sub_api: ['sub_api', 'worker_db9', 'worker_fs4'],
-      sub_ui: ['sub_ui', 'worker_cdp2'],
-    };
-    const targets = mockTree[agentId] || [agentId];
-    if (agentId === 'orch_root') {
-      this.clearTimers();
-    }
-
-    for (const id of targets) {
-      const msg =
-        id === agentId
-          ? `[Error] Agent '${id}' cancelled: ${reason}`
-          : `[Error] Agent '${id}' cancelled: Cancelled because parent agent '${agentId}' was cancelled.`;
-      this.emit({
-        type: 'COMMAND_LOGGED',
-        payload: {
-          id: `cmd_${Date.now()}_cancel_${id}`,
-          timestamp: new Date().toLocaleTimeString(),
-          agent_id: id,
-          command_type: 'Cancel',
-          payload: `<Cancel agent_id="${id}" />`,
-          result_output: msg,
-          is_error: true,
-        },
-      });
-      this.emit({
-        type: 'AGENT_UPDATED',
-        payload: {
-          agent_id: id,
-          status: 'failed',
-          active_blocker: null,
-          error_line: msg,
-        },
-      });
-    }
-
-    if (agentId === 'orch_root') {
-      this.emit({
-        type: 'SESSION_UPDATED',
-        payload: { overall_status: 'Failed' },
-      });
-    }
-    return { cancelled_agent_ids: targets };
+  async cancelAgent(agentId: string, reason = 'Cancelled by user.'): Promise<{ cancelled_agent_ids: string[] }> {
+    this.clearTimers();
+    this.emit({
+      type: 'AGENT_UPDATED',
+      payload: { agent_id: agentId, status: 'failed', active_blocker: null, error_line: reason },
+    });
+    this.emit({ type: 'SESSION_UPDATED', payload: { overall_status: 'Failed' } });
+    return { cancelled_agent_ids: [agentId] };
   }
 }
 

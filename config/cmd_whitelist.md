@@ -28,3 +28,5 @@ traceroute
 dig
 nslookup
 ifconfig
+which
+uv

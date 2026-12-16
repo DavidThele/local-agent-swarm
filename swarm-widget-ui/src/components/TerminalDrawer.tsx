@@ -7,7 +7,6 @@ import {
   ChevronRight,
   ChevronDown,
   CheckCircle2,
-  HelpCircle,
   Sparkles,
   Loader2,
   FileBarChart2,
@@ -23,7 +22,6 @@ interface TerminalDrawerProps {
   isCancellingSelected: boolean;
   allLogs: CommandEvent[];
   activeBlockers: HITLBlocker[];
-  highlightError: boolean;
   analyzerReport: AnalyzerReport | null;
   isAnalyzing: boolean;
   analyzerError: string | null;
@@ -46,10 +44,7 @@ const KNOWN_XML_TAG_RE =
 
 function isXmlFormattingError(log: CommandEvent): boolean {
   const combined = `${log.payload || ''}\n${log.result_output || ''}`;
-  if (/xml|malformed|parse error|unclosed tag|invalid syntax|failed to parse/i.test(combined)) {
-    return true;
-  }
-  return false;
+  return /xml|malformed|parse error|unclosed tag|invalid syntax|failed to parse/i.test(combined);
 }
 
 function extractXmlAttributesPreview(payload: string): string {
@@ -67,13 +62,11 @@ function stripXmlFormatting(raw: string, preserveXml: boolean): string {
   if (preserveXml) return raw.trim();
 
   let cleaned = raw
-    // Convert closing block-ish tags into newlines so inner sections stay readable
     .replace(
       /<\/(?:Summary|Result|Content|Instructions|DoD|Context|Thought|Plan|Answer|Command|Zsh|WriteFile|ReadFile|MarkDone|Question|SpawnAgent|WaitForAgents|SearchDB|Chrome|ListDirectory)>/gi,
       '\n'
     )
     .replace(KNOWN_XML_TAG_RE, '')
-    // Strip any remaining simple XML-like tags (e.g. <Tag> or </Tag>) while avoiding code comparisons like a < b
     .replace(/<\/?[A-Z][A-Za-z0-9_]*(\s+[a-zA-Z0-9_-]+="[^"]*")*\s*\/?>/g, '')
     .replace(/^\[STATUS_DONE\]\s*/i, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -91,24 +84,17 @@ function buildStepPreview(log: CommandEvent, preserveXml: boolean): string {
     .split('\n')
     .map((l) => l.trim())
     .find(Boolean);
-
-  if (firstLine) {
-    return firstLine.length > 72 ? `${firstLine.slice(0, 72)}...` : firstLine;
-  }
+  if (firstLine) return firstLine.length > 68 ? `${firstLine.slice(0, 68)}...` : firstLine;
 
   const attrs = extractXmlAttributesPreview(log.payload || '');
-  if (attrs) {
-    return attrs.length > 72 ? `${attrs.slice(0, 72)}...` : attrs;
-  }
+  if (attrs) return attrs.length > 68 ? `${attrs.slice(0, 68)}...` : attrs;
 
   const strippedResult = stripXmlFormatting(log.result_output || '', preserveXml);
   const resLine = strippedResult
     .split('\n')
     .map((l) => l.trim())
     .find(Boolean);
-  if (resLine) {
-    return resLine.length > 72 ? `${resLine.slice(0, 72)}...` : resLine;
-  }
+  if (resLine) return resLine.length > 68 ? `${resLine.slice(0, 68)}...` : resLine;
 
   return log.command_type;
 }
@@ -127,7 +113,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   isCancellingSelected,
   allLogs,
   activeBlockers,
-  highlightError,
   analyzerReport,
   isAnalyzing,
   analyzerError,
@@ -152,9 +137,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   const finalMarkDoneId = useMemo(() => {
     for (let i = displayedLogs.length - 1; i >= 0; i--) {
-      if (isMarkDoneLog(displayedLogs[i])) {
-        return displayedLogs[i].id;
-      }
+      if (isMarkDoneLog(displayedLogs[i])) return displayedLogs[i].id;
     }
     return null;
   }, [displayedLogs]);
@@ -175,45 +158,37 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     setToggledSteps((prev) => ({ ...prev, [id]: !currentlyExpanded }));
   };
 
-  // =========================================================================
-  // FEEDBACK & ANALYZER MODE (Triggered by '?' Node off Main Orchestrator)
-  // =========================================================================
   if (isFeedbackMode) {
     return (
-      <aside className="flex h-full w-[400px] shrink-0 flex-col border-l border-zinc-800 bg-[#0A0A0C] text-zinc-200">
-        <div className="flex items-center justify-between border-b border-zinc-800 bg-[#111114] px-4 py-3">
+      <aside className="flex h-full w-[380px] shrink-0 flex-col border-l border-zinc-800/80 bg-[#0D0D11] text-zinc-200">
+        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#111116] px-4 py-3">
           <div className="flex items-center gap-2">
-            <HelpCircle className="h-4 w-4 text-[#FF6B00]" />
-            <span className="font-mono text-xs font-bold text-zinc-100">
-              Feedback &amp; Analyzer
-            </span>
+            <Sparkles className="h-4 w-4 text-zinc-300" />
+            <span className="text-xs font-semibold text-zinc-100">Analyze Run &amp; Feedback</span>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            className="rounded-lg p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
-          <div className="rounded-xl border border-zinc-800/80 bg-[#111114] p-3.5">
-            <p className="text-xs font-semibold text-zinc-100">
-              Audit this run &amp; upgrade swarm memory
+          <div className="rounded-xl border border-zinc-800/80 bg-[#131318] p-3.5">
+            <p className="text-xs font-medium text-zinc-100">
+              Review this session &amp; update swarm memory
             </p>
-            <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-              Share what went well, anything that felt off, or preferences you want codified into{' '}
-              <span className="font-mono text-zinc-300">AGENTS.md</span> and reusable skills.
-              Feedback is optional.
+            <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+              Share what worked well or what you&apos;d like changed. The analyzer updates{' '}
+              <span className="font-mono text-zinc-300">AGENTS.md</span> and skills automatically.
             </p>
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label
-              htmlFor="swarm-feedback-input"
-              className="font-mono text-[10px] uppercase text-zinc-500"
-            >
-              User Feedback (Optional)
+            <label htmlFor="swarm-feedback-input" className="text-[11px] font-medium text-zinc-400">
+              Feedback (optional)
             </label>
             <textarea
               id="swarm-feedback-input"
@@ -221,13 +196,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               value={feedbackText}
               onChange={(e) => onFeedbackTextChange(e.target.value)}
               disabled={isAnalyzing}
-              placeholder="e.g., Prefer uv over pip, skip running e2e tests unless asked, or note a mistake a worker made..."
-              className="w-full resize-none rounded-xl border border-zinc-800 bg-[#111114] p-3 text-xs leading-relaxed text-zinc-100 placeholder-zinc-600 focus:border-[#FF6B00]/70 focus:outline-none disabled:opacity-60"
+              placeholder="e.g., Prefer uv over pip, keep responses concise, or note a mistake a worker made..."
+              className="w-full resize-none rounded-xl border border-zinc-800 bg-[#131318] p-3 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-60"
             />
           </div>
 
           {analyzerError && (
-            <div className="rounded-lg border border-[#8a3a3a] bg-[#1a1111] px-3 py-2 font-mono text-[11px] text-[#c77575]">
+            <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
               {analyzerError}
             </div>
           )}
@@ -236,7 +211,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             type="button"
             disabled={isAnalyzing}
             onClick={() => onRunAnalyzer(feedbackText)}
-            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-[#FF6B00] px-4 text-xs font-bold text-black transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-4 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isAnalyzing ? (
               <>
@@ -246,7 +221,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             ) : (
               <>
                 <Sparkles className="h-3.5 w-3.5" />
-                <span>Run Swarm Analyzer</span>
+                <span>Run Analyzer</span>
               </>
             )}
           </button>
@@ -255,9 +230,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             <button
               type="button"
               onClick={onOpenAnalyzerModal}
-              className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-[#111114] px-4 font-mono text-[11px] text-zinc-300 transition hover:border-zinc-600 hover:text-white"
+              className="flex h-9 w-full items-center justify-center gap-2 rounded-xl border border-zinc-800 bg-[#131318] px-4 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-white"
             >
-              <FileBarChart2 className="h-3.5 w-3.5 text-[#568f70]" />
+              <FileBarChart2 className="h-3.5 w-3.5 text-emerald-400" />
               <span>View Last Report ({analyzerReport.efficiency_score})</span>
             </button>
           )}
@@ -266,18 +241,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     );
   }
 
-  // =========================================================================
-  // AGENT / SWARM LOG STREAM MODE (Collapsed Steps + Highlighted MarkDone)
-  // =========================================================================
   return (
-    <aside className="flex h-full w-[400px] shrink-0 flex-col border-l border-zinc-800 bg-[#0A0A0C] text-zinc-200">
-      <div className="flex items-center justify-between border-b border-zinc-800 bg-[#111114] px-4 py-3">
-        <div className="flex items-center gap-2">
-          <TerminalIcon className="h-4 w-4 text-zinc-400" />
-          <span className="font-mono text-xs font-bold text-zinc-100">
-            {selectedAgent && !showAllLogs ? selectedAgent.agent_id : 'Swarm Log Stream'}
+    <aside className="flex h-full w-[380px] shrink-0 flex-col border-l border-zinc-800/80 bg-[#0D0D11] text-zinc-200">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#111116] px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <TerminalIcon className="h-4 w-4 shrink-0 text-zinc-400" />
+          <span className="truncate text-xs font-semibold text-zinc-100">
+            {selectedAgent && !showAllLogs ? selectedAgent.agent_id : 'Activity Inspector'}
           </span>
-          <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
             {displayedLogs.length}
           </span>
         </div>
@@ -285,19 +257,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         <div className="flex items-center gap-1.5">
           {selectedAgent && (
             <button
+              type="button"
               onClick={() => {
                 setShowAllLogs(!showAllLogs);
                 if (!showAllLogs) onClearAgentFilter();
               }}
-              className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[10px] text-zinc-400 hover:text-zinc-200"
+              className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-[#16161C] px-2 py-1 text-[10.5px] text-zinc-400 hover:text-zinc-200"
             >
               <Filter className="h-3 w-3" />
-              {showAllLogs ? 'All' : 'Isolated'}
+              {showAllLogs ? 'All' : 'Agent'}
             </button>
           )}
           <button
+            type="button"
             onClick={onClose}
-            className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            className="rounded-lg p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
           </button>
@@ -307,43 +281,39 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       {selectedAgent &&
         selectedAgent.status !== 'completed' &&
         selectedAgent.status !== 'failed' && (
-          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#120d0d] px-4 py-2">
-            <span className="truncate font-mono text-[10px] text-zinc-400">
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-rose-950/20 px-4 py-2">
+            <span className="truncate text-[11px] text-zinc-400">
               {selectedAgent.type === 'Main'
-                ? 'Cancelling root stops the entire swarm'
-                : selectedAgent.type === 'Sub'
-                ? 'Cancelling also stops all spawned workers'
-                : 'Reports error to parent orchestrator'}
+                ? 'Stopping stops the entire run'
+                : 'Stops this agent and its children'}
             </span>
             <button
               type="button"
               disabled={isCancellingSelected}
               onClick={() => onCancelAgent(selectedAgent.agent_id)}
-              className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#8a3a3a] bg-[#1e1111] px-2.5 py-1 font-mono text-[10px] font-semibold text-[#c77575] transition hover:border-[#a85454] hover:bg-[#2a1515] hover:text-[#e39696] disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/40 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:border-rose-500/70 disabled:opacity-50"
             >
               <OctagonX className="h-3 w-3" />
-              <span>{isCancellingSelected ? 'Cancelling...' : 'Cancel Processing'}</span>
+              <span>{isCancellingSelected ? 'Stopping...' : 'Stop'}</span>
             </button>
           </div>
         )}
 
-      {relevantBlockers.map((blk) => (
-        <HitlActionCenter key={blk.blocker_id} blocker={blk} onResolve={onResolveHitl} />
-      ))}
+      {relevantBlockers.length > 0 && (
+        <div className="space-y-2 p-3 pb-0">
+          {relevantBlockers.map((blk) => (
+            <HitlActionCenter key={blk.blocker_id} blocker={blk} onResolve={onResolveHitl} />
+          ))}
+        </div>
+      )}
 
       {selectedAgent?.status === 'failed' && selectedAgent.error_line && (
-        <div
-          className={`mx-3 mt-2.5 rounded-lg border p-3 font-mono text-xs ${
-            highlightError
-              ? 'border-[#8a3a3a] bg-[#1a1111] text-zinc-200'
-              : 'border-zinc-800 bg-[#111114] text-zinc-400'
-          }`}
-        >
-          <div className="mb-1 flex items-center gap-1.5 font-bold text-[#a85454]">
+        <div className="mx-3 mt-2.5 rounded-xl border border-rose-500/40 bg-rose-950/20 p-3 text-xs">
+          <div className="mb-1 flex items-center gap-1.5 font-semibold text-rose-300">
             <AlertTriangle className="h-3.5 w-3.5" />
-            <span>STDERR FAULT</span>
+            <span>Error</span>
           </div>
-          <div className="break-all rounded bg-[#0A0A0C] p-2 text-[11px] text-zinc-300">
+          <div className="break-all rounded-lg bg-[#0B0B0E] p-2 font-mono text-[11px] text-zinc-300">
             {selectedAgent.error_line}
           </div>
         </div>
@@ -351,8 +321,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       <div className="flex-1 space-y-1.5 overflow-y-auto p-3 font-mono text-xs">
         {displayedLogs.length === 0 ? (
-          <div className="flex h-32 items-center justify-center text-[11px] text-zinc-600">
-            No steps logged yet.
+          <div className="flex h-32 items-center justify-center font-sans text-xs text-zinc-500">
+            No tool calls logged yet.
           </div>
         ) : (
           displayedLogs.map((log) => {
@@ -368,14 +338,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             const formattedResult = stripXmlFormatting(log.result_output || '', preserveXml);
 
             const containerClass = log.is_error
-              ? 'border-[#7f3737] bg-[#140e0e]'
+              ? 'border-rose-500/40 bg-rose-950/15'
               : isFinalDone
-              ? 'border-[#3b6e52] bg-[#0f1713] shadow-[0_0_0_1px_rgba(59,110,82,0.2)]'
-              : 'border-zinc-800/80 bg-[#111114]';
+              ? 'border-emerald-500/40 bg-emerald-950/15'
+              : 'border-zinc-800/80 bg-[#131318]';
 
             return (
-              <div key={log.id} className={`rounded-lg border transition-colors ${containerClass}`}>
-                {/* Compact Collapsible Header Row */}
+              <div key={log.id} className={`rounded-xl border transition-colors ${containerClass}`}>
                 <button
                   type="button"
                   onClick={() => toggleStep(log.id, isExpanded)}
@@ -390,21 +359,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                   </span>
 
                   {isFinalDone ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#568f70]" />
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                   ) : log.is_error ? (
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#a85454]" />
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                   ) : null}
 
                   <span
                     className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                       isFinalDone
-                        ? 'bg-[#3b6e52]/25 text-[#75b892]'
+                        ? 'bg-emerald-500/15 text-emerald-300'
                         : log.is_error
-                        ? 'bg-[#7f3737]/25 text-[#c77575]'
-                        : 'bg-zinc-900 text-zinc-300'
+                        ? 'bg-rose-500/15 text-rose-300'
+                        : 'bg-zinc-800 text-zinc-300'
                     }`}
                   >
-                    {isDone ? 'MarkDone' : log.command_type}
+                    {isDone ? 'Result' : log.command_type}
                   </span>
 
                   {(!selectedAgent || showAllLogs) && (
@@ -418,34 +387,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                   <span className="shrink-0 text-[10px] text-zinc-600">{log.timestamp}</span>
                 </button>
 
-                {/* Expanded Details */}
                 {isExpanded && (
                   <div className="border-t border-zinc-800/70 px-2.5 pb-2.5 pt-2">
-                    {preserveXml && (
-                      <div className="mb-1.5 text-[10px] font-semibold text-[#c77575]">
-                        Raw XML preserved (formatting error detected)
-                      </div>
-                    )}
-
                     {formattedPayload && (
-                      <pre
-                        className={`overflow-x-auto whitespace-pre-wrap rounded p-2 text-[11px] leading-relaxed ${
-                          isFinalDone
-                            ? 'bg-[#0a100d] text-zinc-100'
-                            : 'bg-[#0A0A0C] text-zinc-200'
-                        }`}
-                      >
+                      <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-[#0B0B0E] p-2 text-[11px] leading-relaxed text-zinc-200">
                         {formattedPayload}
                       </pre>
                     )}
 
                     {formattedResult && formattedResult !== formattedPayload && (
                       <pre
-                        className={`mt-1.5 overflow-x-auto whitespace-pre-wrap border-l-2 pl-2 text-[11px] leading-relaxed ${
+                        className={`mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-2 text-[11px] leading-relaxed ${
                           log.is_error
-                            ? 'border-[#8a3a3a] text-[#b86b6b]'
+                            ? 'border-rose-500/60 text-rose-300'
                             : isFinalDone
-                            ? 'border-[#3b6e52] text-[#8dc7a6]'
+                            ? 'border-emerald-500/60 text-emerald-200'
                             : 'border-zinc-700 text-zinc-400'
                         }`}
                       >

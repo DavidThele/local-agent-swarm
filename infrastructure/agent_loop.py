@@ -91,11 +91,13 @@ def save_agent_trace(
     payload = {
         "agent_id": agent_id,
         "parent_id": chat_context_state.get("parent_agent_id"),
+        "turn_id": chat_context_state.get("turn_id"),
+        "orchestration_mode": chat_context_state.get("orchestration_mode", "full"),
         "agent_type": agent_type.value,
         "timestamp": datetime.now().isoformat(),
         "status": status,
         "iterations_used": iterations_used,
-        "max_iterations": MAX_ORCHESTRATOR_ITERATIONS if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.SUB_ORCHESTRATOR) else MAX_WORKER_ITERATIONS,
+        "max_iterations": MAX_ORCHESTRATOR_ITERATIONS if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.SUB_ORCHESTRATOR, AgentType.QUICK_CHAT) else MAX_WORKER_ITERATIONS,
         "total_cost_usd": round(total_cost, 6),
         "instructions": instructions,
         "dod": dod,
@@ -167,6 +169,7 @@ def _send_prompt_with_guards(
     cancel_event: threading.Event,
     remaining_thinking_seconds: float | None,
     thinking_level: str | None = None,
+    backend: str | None = None,
 ) -> tuple[str, list, dict | float, float]:
     """
     Runs send_prompt in a daemon thread so active LLM thinking can be interrupted
@@ -191,18 +194,23 @@ def _send_prompt_with_guards(
                 "google_search": google_search,
                 "cancel_event": call_cancel_event,
             }
-            if thinking_level is not None:
-                callable_target = getattr(send_prompt, "side_effect", None)
-                if not callable(callable_target):
-                    callable_target = send_prompt
+            callable_target = getattr(send_prompt, "side_effect", None)
+            if not callable(callable_target):
+                callable_target = send_prompt
+
+            def _accepts_kwarg(name: str) -> bool:
                 try:
                     sig = inspect.signature(callable_target)
-                    if "thinking_level" in sig.parameters or any(
+                    return name in sig.parameters or any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        kwargs["thinking_level"] = thinking_level
+                    )
                 except (TypeError, ValueError):
-                    kwargs["thinking_level"] = thinking_level
+                    return True
+
+            if thinking_level is not None and _accepts_kwarg("thinking_level"):
+                kwargs["thinking_level"] = thinking_level
+            if backend is not None and _accepts_kwarg("backend"):
+                kwargs["backend"] = backend
             result_box["value"] = send_prompt(**kwargs)
         except BaseException as exc:
             result_box["error"] = exc
@@ -333,15 +341,22 @@ def run_agent(
 
     max_iters = (
         MAX_ORCHESTRATOR_ITERATIONS
-        if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.SUB_ORCHESTRATOR)
+        if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.SUB_ORCHESTRATOR, AgentType.QUICK_CHAT)
         else MAX_WORKER_ITERATIONS
     )
     ui_role = (
         "Main"
-        if agent_type is AgentType.MAIN_ORCHESTRATOR
+        if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.QUICK_CHAT)
         else "Sub"
         if agent_type is AgentType.SUB_ORCHESTRATOR
         else "Worker"
+    )
+    turn_id = chat_context_state.get("turn_id")
+    thinking_overrides = chat_context_state.get("thinking_levels") or {}
+    resolved_thinking_level = (
+        thinking_overrides.get(agent_type.value)
+        or thinking_overrides.get(ui_role.lower())
+        or agent_type.thinking_level
     )
 
     ui_bridge.emit(
@@ -349,7 +364,10 @@ def run_agent(
         {
             "agent_id": agent_id,
             "parent_id": chat_context_state.get("parent_agent_id"),
+            "turn_id": turn_id,
             "type": ui_role,
+            "role_key": agent_type.value,
+            "thinking_level": resolved_thinking_level,
             "status": "booting",
             "current_iteration": 0,
             "max_iterations": max_iters,
@@ -427,7 +445,13 @@ def run_agent(
         current_prompt += f"<Context>{context}</Context>\n"
         if dod:
             current_prompt += f"<DoD>{dod}</DoD>\n"
-        if agent_type is AgentType.MAIN_ORCHESTRATOR and chat_context_state.get("request_chat_title"):
+        orchestration_mode = str(chat_context_state.get("orchestration_mode", "full")).lower()
+        if agent_type is AgentType.MAIN_ORCHESTRATOR and orchestration_mode == "half":
+            current_prompt += (
+                "\n[System Note] Half Orchestration mode is active: Sub-Orchestrators are disabled. "
+                "Delegate execution tasks directly to <SpawnAgent type=\"worker\"> agents.\n"
+            )
+        if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.QUICK_CHAT) and chat_context_state.get("request_chat_title"):
             current_prompt += (
                 "\n[System Note] Because this is the start of a new session, include a "
                 "<ChatTitle>brief 2-5 word title</ChatTitle> tag in your first response "
@@ -435,7 +459,7 @@ def run_agent(
             )
 
         model_to_use = agent_type.model
-        thinking_level_to_use = agent_type.thinking_level
+        thinking_level_to_use = resolved_thinking_level
 
         # -------------------------------------------------------------------------
         # RESUME HISTORY LOGIC
@@ -504,6 +528,7 @@ def run_agent(
             remaining_thinking = (
                 thinking_budget - thinking_time_used if thinking_budget is not None else None
             )
+            router_backend = chat_context_state.get("router_backend")
             llm_output, chat_history, cost, turn_thinking_sec = _send_prompt_with_guards(
                 prompt_text=current_prompt,
                 model=model_to_use,
@@ -512,6 +537,7 @@ def run_agent(
                 cancel_event=cancel_event,
                 remaining_thinking_seconds=remaining_thinking,
                 thinking_level=thinking_level_to_use,
+                backend=router_backend,
             )
             thinking_time_used += turn_thinking_sec
 
@@ -543,6 +569,7 @@ def run_agent(
                 "AGENT_UPDATED",
                 {
                     "agent_id": agent_id,
+                    "turn_id": turn_id,
                     "status": "executing",
                     "current_iteration": current_iter,
                     "cost_usd": round(cumulative_cost, 4),
@@ -550,10 +577,25 @@ def run_agent(
             )
 
             commands = parse_llm_output(llm_output)
+            ui_bridge.emit(
+                "AGENT_TURN",
+                {
+                    "id": f"turn_{uuid.uuid4().hex[:8]}",
+                    "turn_id": turn_id,
+                    "agent_id": agent_id,
+                    "iteration": current_iter,
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                    "raw_output": llm_output or "",
+                    "cost_usd": round(turn_cost, 6),
+                    "thinking_sec": round(turn_thinking_sec, 2),
+                    "commands_count": len(commands),
+                    **turn_tokens,
+                },
+            )
 
             if not commands:
                 if chat_context_state["active_children"]:
-                    ui_bridge.emit("AGENT_UPDATED", {"agent_id": agent_id, "status": "waiting"})
+                    ui_bridge.emit("AGENT_UPDATED", {"agent_id": agent_id, "turn_id": turn_id, "status": "waiting"})
                     current_prompt = drain_child_notifications(
                         chat_context_state,
                         block_mode="any",
@@ -564,6 +606,7 @@ def run_agent(
 
                 trace_events.append({
                     "iteration": current_iter,
+                    "turn_id": turn_id,
                     "llm_output": llm_output,
                     "environment_results": current_prompt,
                     "turn_cost_usd": round(turn_cost, 6),
@@ -609,6 +652,8 @@ def run_agent(
                         "COMMAND_LOGGED",
                         {
                             "id": f"cmd_{uuid.uuid4().hex[:8]}",
+                            "turn_id": turn_id,
+                            "iteration": current_iter,
                             "timestamp": datetime.now().strftime("%H:%M:%S"),
                             "agent_id": agent_id,
                             "command_type": cmd.command,
@@ -645,6 +690,7 @@ def run_agent(
             env_res_str = final_result if is_done else results_string.strip()
             trace_events.append({
                 "iteration": current_iter,
+                "turn_id": turn_id,
                 "llm_output": llm_output,
                 "environment_results": env_res_str,
                 "turn_cost_usd": round(turn_cost, 6),
@@ -656,6 +702,7 @@ def run_agent(
             })
 
             if is_done:
+                clean_final_output = (final_result or "").removeprefix("[STATUS_DONE]").strip()
                 save_agent_trace(
                     chat_context_state, agent_id, agent_type, instructions,
                     dod, "success", past_iterations + current_iter, cumulative_cost, past_events + trace_events
@@ -665,9 +712,11 @@ def run_agent(
                     "AGENT_UPDATED",
                     {
                         "agent_id": agent_id,
+                        "turn_id": turn_id,
                         "status": "completed",
                         "current_iteration": current_iter,
                         "cost_usd": round(cumulative_cost, 4),
+                        "final_output": clean_final_output,
                     },
                 )
                 log(f"[{agent_type.value}:{agent_id}] Task Completed Successfully.", "success")

@@ -274,6 +274,10 @@ def spawn_background_agent(
         "notification_queue": queue.Queue(),
         "active_children": {},
         "cancel_event": child_cancel_event,
+        "orchestration_mode": parent_context_state.get("orchestration_mode", "full"),
+        "thinking_levels": parent_context_state.get("thinking_levels") or {},
+        "router_backend": parent_context_state.get("router_backend"),
+        "turn_id": parent_context_state.get("turn_id"),
     }
     if "thinking_timeout_seconds" in parent_context_state:
         child_context_state["thinking_timeout_seconds"] = parent_context_state["thinking_timeout_seconds"]

@@ -300,11 +300,8 @@ class WindowBridgeHandler(NSObject):
             action = data.get("type")
 
             if action == "resize_right":
-                # Keep left & top edges anchored; expand/contract strictly to the right
-                new_w = float(data.get("width", 920))
-                frame = self.window.frame()
-                new_frame = NSMakeRect(frame.origin.x, frame.origin.y, new_w, frame.size.height)
-                self.window.setFrame_display_animate_(new_frame, True, True)
+                # Preserve user's manual window width; drawer slides smoothly inside the window
+                return
 
             elif action == "minimize":
                 self.window.miniaturize_(None)
@@ -313,6 +310,61 @@ class WindowBridgeHandler(NSObject):
                 self.shutdown_controller.teardown_ui_and_stop_loop()
         except Exception as exc:
             log(f"[SwarmGUI] Window bridge error: {exc}", "warning")
+
+
+class DropEnabledWebView(WebKit.WKWebView):
+    """WKWebView subclass that accepts macOS Finder file drops and forwards real absolute paths to JS."""
+
+    def _extract_file_paths(self, sender) -> list[str]:
+        try:
+            pb = sender.draggingPasteboard()
+            paths = pb.propertyListForType_("NSFilenamesPboardType")
+            if paths:
+                return [str(p) for p in paths]
+        except Exception:
+            pass
+        return []
+
+    def _notify_drag_state(self, active: bool) -> None:
+        try:
+            flag = "true" if active else "false"
+            self.evaluateJavaScript_completionHandler_(
+                f"window.__onNativeDragState && window.__onNativeDragState({flag});",
+                None,
+            )
+        except Exception:
+            pass
+
+    def draggingEntered_(self, sender):
+        paths = self._extract_file_paths(sender)
+        if paths:
+            self._notify_drag_state(True)
+            return 1  # NSDragOperationCopy
+        return objc.super(DropEnabledWebView, self).draggingEntered_(sender)
+
+    def draggingUpdated_(self, sender):
+        if self._extract_file_paths(sender):
+            return 1  # NSDragOperationCopy
+        return objc.super(DropEnabledWebView, self).draggingUpdated_(sender)
+
+    def draggingExited_(self, sender):
+        self._notify_drag_state(False)
+        return objc.super(DropEnabledWebView, self).draggingExited_(sender)
+
+    def performDragOperation_(self, sender):
+        paths = self._extract_file_paths(sender)
+        self._notify_drag_state(False)
+        if paths:
+            payload = json.dumps(paths)
+            try:
+                self.evaluateJavaScript_completionHandler_(
+                    f"window.__onNativeFileDrop && window.__onNativeFileDrop({payload});",
+                    None,
+                )
+            except Exception as exc:
+                log(f"[SwarmGUI] Failed to dispatch native file drop: {exc}", "warning")
+            return True
+        return objc.super(DropEnabledWebView, self).performDragOperation_(sender)
 
 
 def start_backend_server() -> tuple[uvicorn.Server, threading.Thread]:
@@ -424,6 +476,7 @@ def launch_native_window(url: str, shutdown_controller: SwarmShutdownController)
     window.setDelegate_(window_delegate)
 
     config = WebKit.WKWebViewConfiguration.alloc().init()
+    config.setWebsiteDataStore_(WebKit.WKWebsiteDataStore.nonPersistentDataStore())
     controller = WebKit.WKUserContentController.alloc().init()
     handler = WindowBridgeHandler.alloc().initWithWindow_shutdownController_(
         window, shutdown_controller
@@ -437,13 +490,17 @@ def launch_native_window(url: str, shutdown_controller: SwarmShutdownController)
     )
 
     content_bounds = window.contentView().bounds()
-    webview = WebKit.WKWebView.alloc().initWithFrame_configuration_(content_bounds, config)
+    webview = DropEnabledWebView.alloc().initWithFrame_configuration_(content_bounds, config)
     webview.setAutoresizingMask_(18)  # NSViewWidthSizable | NSViewHeightSizable
+    webview.registerForDraggedTypes_(["NSFilenamesPboardType"])
 
     shutdown_controller.attach_ui(window, webview, controller, signal_timer=signal_timer)
     _KEEP_ALIVE.extend([window, window_delegate, handler, controller, webview, signal_watcher, signal_timer])
 
-    req = NSURLRequest.requestWithURL_(NSURL.URLWithString_(url))
+    # cachePolicy=1 is NSURLRequestReloadIgnoringLocalCacheData
+    req = NSURLRequest.requestWithURL_cachePolicy_timeoutInterval_(
+        NSURL.URLWithString_(url), 1, 30.0
+    )
     webview.loadRequest_(req)
 
     window.setContentView_(webview)

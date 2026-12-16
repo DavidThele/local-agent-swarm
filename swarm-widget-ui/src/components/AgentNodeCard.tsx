@@ -1,86 +1,140 @@
 import React from 'react';
 import { Handle, Position, NodeProps } from '@xyflow/react';
 import {
-  Crown,
-  GitFork,
+  AlertTriangle,
+  CheckCircle2,
   Cog,
-  ShieldAlert,
+  Cpu,
+  GitFork,
   HelpCircle,
-  UserCheck,
+  Loader2,
+  Maximize2,
   Minimize2,
   OctagonX,
+  ShieldAlert,
+  UserCheck,
 } from 'lucide-react';
 import { AgentNodeData } from '../types/swarm';
 
 export interface AgentFlowNodeData extends AgentNodeData {
   isExpanded?: boolean;
   isCancelling?: boolean;
-  onCollapse?: (agentId: string) => void;
+  onToggleExpand?: (agentId: string) => void;
   onCancelAgent?: (agentId: string) => void;
 }
 
-export const AgentNodeCard: React.FC<NodeProps> = ({ data }) => {
+function humanRoleTitle(node: AgentFlowNodeData): string {
+  if (node.role_key === 'quick_chat') return 'Assistant';
+  if (node.type === 'Main') return 'Main Orchestrator';
+  if (node.type === 'Sub') return 'Sub-Orchestrator';
+  return 'Worker';
+}
+
+export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
   const node = data as unknown as AgentFlowNodeData;
   const isExpanded = Boolean(node.isExpanded);
   const hasBlocker = Boolean(node.active_blocker);
+  const isActive =
+    node.status === 'booting' || node.status === 'executing' || node.status === 'waiting';
 
-  // Desaturated status rings only upon completion or failure (or orange pulse if HITL blocked)
-  const circleRingClass =
-    node.status === 'failed'
-      ? 'border-[#8a3a3a] ring-2 ring-[#8a3a3a]/40 bg-[#141112]'
-      : node.status === 'completed'
-      ? 'border-[#3b6e52] ring-2 ring-[#3b6e52]/35 bg-[#111513]'
-      : hasBlocker
-      ? 'border-[#FF6B00] ring-2 ring-[#FF6B00]/40 bg-[#161311]'
-      : 'border-zinc-700 bg-[#141418] hover:border-zinc-500';
+  const RoleIcon = node.type === 'Main' ? Cpu : node.type === 'Sub' ? GitFork : Cog;
 
-  const RoleIcon =
-    node.type === 'Main' ? Crown : node.type === 'Sub' ? GitFork : Cog;
+  const statusLabel = hasBlocker
+    ? 'Needs Input'
+    : node.status === 'booting'
+    ? 'Thinking'
+    : node.status === 'executing'
+    ? 'Running'
+    : node.status === 'waiting'
+    ? 'Waiting'
+    : node.status === 'completed'
+    ? 'Done'
+    : 'Failed';
+
+  const borderClass = hasBlocker
+    ? 'border-amber-500/70 bg-[#17140E]'
+    : node.status === 'failed'
+    ? 'border-rose-500/50 bg-[#171113]'
+    : node.status === 'completed'
+    ? 'border-emerald-500/40 bg-[#101613]'
+    : selected
+    ? 'border-zinc-400 bg-[#16161B]'
+    : 'border-zinc-800 bg-[#131318] hover:border-zinc-700';
+
+  const statusBadgeClass = hasBlocker
+    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+    : node.status === 'failed'
+    ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+    : node.status === 'completed'
+    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+    : 'bg-zinc-800/90 text-zinc-300 border-zinc-700/80';
 
   // =========================================================================
-  // STATE 1: UNEXPANDED (DEFAULT) — Minimalist 52x52 Circle with Vector Icon
+  // COMPACT PILL CARD (DEFAULT) — Readable at a glance, never a mystery circle
   // =========================================================================
   if (!isExpanded) {
     return (
       <div
         data-agent-node={node.agent_id}
-        className={`relative flex h-[52px] w-[52px] cursor-pointer items-center justify-center rounded-full border transition-colors ${circleRingClass}`}
+        className={`relative w-[228px] cursor-pointer rounded-xl border px-3 py-2.5 text-left shadow-lg transition-all ${borderClass} ${
+          selected ? 'ring-1 ring-zinc-300/40' : ''
+        }`}
       >
         {node.type !== 'Main' && (
           <Handle
             type="target"
             position={Position.Top}
-            className="!h-1.5 !w-1.5 !border-0 !bg-zinc-600"
+            className="!h-2 !w-2 !border-0 !bg-zinc-600"
           />
         )}
 
-        <RoleIcon
-          className={`h-5 w-5 ${
-            hasBlocker
-              ? 'text-[#FF6B00]'
-              : node.status === 'failed'
-              ? 'text-[#a85454]'
-              : node.status === 'completed'
-              ? 'text-[#568f70]'
-              : 'text-zinc-300'
-          }`}
-          strokeWidth={1.75}
-        />
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {isActive ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-zinc-200" />
+            ) : node.status === 'completed' ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+            )}
+            <span className="truncate text-xs font-semibold text-zinc-100">
+              {humanRoleTitle(node)}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              node.onToggleExpand?.(node.agent_id);
+            }}
+            className="rounded p-0.5 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
+            title="Expand card"
+          >
+            <Maximize2 className="h-3 w-3" />
+          </button>
+        </div>
+
+        <p className="mt-1.5 line-clamp-1 text-[11px] text-zinc-400">
+          {node.instructions || node.agent_id}
+        </p>
+
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass}`}
+          >
+            {statusLabel}
+          </span>
+          <span className="font-mono text-[10px] text-zinc-500">
+            Step {node.current_iteration} • ${node.cost_usd.toFixed(2)}
+          </span>
+        </div>
 
         {node.type !== 'Worker' && (
           <Handle
             type="source"
             position={Position.Bottom}
-            className="!h-1.5 !w-1.5 !border-0 !bg-zinc-600"
-          />
-        )}
-
-        {node.type === 'Main' && (
-          <Handle
-            id="feedback-out"
-            type="source"
-            position={Position.Right}
-            className="!h-1.5 !w-1.5 !border-0 !bg-transparent"
+            className="!h-2 !w-2 !border-0 !bg-zinc-600"
           />
         )}
       </div>
@@ -88,32 +142,14 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data }) => {
   }
 
   // =========================================================================
-  // STATE 2: EXPANDED (ON-CLICK) — Detailed Monochrome Glassmorphic Card
+  // EXPANDED CARD — Detailed Agent Inspector Card
   // =========================================================================
-  const statusLabel =
-    node.status === 'booting'
-      ? 'Thinking'
-      : node.status === 'executing'
-      ? 'Executing'
-      : node.status === 'waiting'
-      ? 'Waiting'
-      : node.status === 'completed'
-      ? 'Completed'
-      : 'Failed';
-
-  const cardBorderClass =
-    node.status === 'failed'
-      ? 'border-[#8a3a3a] bg-[#141112]/95'
-      : node.status === 'completed'
-      ? 'border-[#3b6e52] bg-[#111413]/95'
-      : hasBlocker
-      ? 'border-[#FF6B00] bg-[#161311]/95'
-      : 'border-zinc-700 bg-[#141418]/95';
-
   return (
     <div
       data-agent-node={node.agent_id}
-      className={`relative w-[260px] rounded-xl border p-3.5 text-left backdrop-blur-md shadow-2xl ${cardBorderClass}`}
+      className={`relative w-[290px] rounded-xl border p-3.5 text-left shadow-2xl transition-all ${borderClass} ${
+        selected ? 'ring-1 ring-zinc-300/40' : ''
+      }`}
     >
       {node.type !== 'Main' && (
         <Handle
@@ -123,26 +159,32 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data }) => {
         />
       )}
 
-      {/* Card Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
-        <div className="flex items-center gap-2">
-          <RoleIcon className="h-4 w-4 text-zinc-300" />
-          <span className="font-mono text-xs font-bold text-zinc-100">
-            {node.agent_id}
-          </span>
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <RoleIcon className="h-4 w-4 shrink-0 text-zinc-300" />
+          <div className="min-w-0">
+            <div className="truncate text-xs font-semibold text-zinc-100">
+              {humanRoleTitle(node)}
+            </div>
+            <div className="truncate font-mono text-[10px] text-zinc-500">{node.agent_id}</div>
+          </div>
         </div>
-        <div className="flex items-center gap-1.5">
-          <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-400">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${statusBadgeClass}`}
+          >
             {statusLabel}
           </span>
-          {node.onCollapse && (
+          {node.onToggleExpand && (
             <button
+              type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                node.onCollapse?.(node.agent_id);
+                node.onToggleExpand?.(node.agent_id);
               }}
-              className="rounded p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-              title="Collapse to minimal circle"
+              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+              title="Collapse card"
             >
               <Minimize2 className="h-3 w-3" />
             </button>
@@ -150,17 +192,21 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data }) => {
         </div>
       </div>
 
-      {/* Instructions & DoD */}
-      <p className="mt-2.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-300">
+      {/* Instructions */}
+      <p className="mt-2.5 line-clamp-3 text-xs leading-relaxed text-zinc-300">
         {node.instructions}
       </p>
-      <p className="mt-1 line-clamp-1 font-mono text-[10px] text-zinc-500">
-        DoD: {node.dod}
-      </p>
+
+      {/* Final Output Preview */}
+      {node.final_output && (
+        <div className="mt-2 rounded-lg bg-[#0B0B0E] p-2 text-[11px] leading-relaxed text-zinc-300 line-clamp-3">
+          {node.final_output}
+        </div>
+      )}
 
       {/* Active HITL Banner */}
       {hasBlocker && node.active_blocker && (
-        <div className="mt-2.5 flex items-center gap-1.5 rounded border border-[#FF6B00]/50 bg-[#FF6B00]/10 px-2 py-1 text-[10px] font-medium text-[#FF6B00]">
+        <div className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-medium text-amber-300">
           {node.active_blocker.blocker_type === 'Security' && (
             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
           )}
@@ -175,52 +221,41 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data }) => {
       )}
 
       {/* Footer Metrics */}
-      <div className="mt-3 flex items-center justify-between border-t border-zinc-800/80 pt-2 font-mono text-[10px] text-zinc-400">
-        <span>${node.cost_usd.toFixed(2)}</span>
-        <span className={node.status === 'failed' ? 'text-[#a85454]' : 'text-zinc-400'}>
-          Iter {node.current_iteration}/{node.max_iterations}
+      <div className="mt-3 flex items-center justify-between border-t border-zinc-800/80 pt-2 font-mono text-[10.5px] text-zinc-400">
+        <div className="flex items-center gap-2">
+          <span>${node.cost_usd.toFixed(3)}</span>
+          {node.thinking_level && (
+            <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[9.5px] text-zinc-400">
+              {node.thinking_level}
+            </span>
+          )}
+        </div>
+        <span className={node.status === 'failed' ? 'text-rose-400' : 'text-zinc-400'}>
+          Step {node.current_iteration}/{node.max_iterations}
         </span>
       </div>
 
-      {/* Cancel Processing Action (Active Nodes Only) */}
-      {node.onCancelAgent &&
-        node.status !== 'completed' &&
-        node.status !== 'failed' && (
-          <button
-            type="button"
-            disabled={Boolean(node.isCancelling)}
-            onClick={(e) => {
-              e.stopPropagation();
-              node.onCancelAgent?.(node.agent_id);
-            }}
-            title={
-              node.type === 'Main'
-                ? 'Cancel entire swarm run'
-                : node.type === 'Sub'
-                ? 'Cancel this sub-orchestrator and all workers spawned off it'
-                : 'Cancel this worker and report error to parent orchestrator'
-            }
-            className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#8a3a3a]/80 bg-[#1a1010] px-2.5 py-1.5 font-mono text-[10px] font-semibold text-[#c77575] transition hover:border-[#a85454] hover:bg-[#241313] hover:text-[#e39696] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <OctagonX className="h-3 w-3" />
-            <span>{node.isCancelling ? 'Cancelling...' : 'Cancel Processing'}</span>
-          </button>
-        )}
+      {/* Cancel Action (Active Nodes Only) */}
+      {node.onCancelAgent && isActive && (
+        <button
+          type="button"
+          disabled={Boolean(node.isCancelling)}
+          onClick={(e) => {
+            e.stopPropagation();
+            node.onCancelAgent?.(node.agent_id);
+          }}
+          className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 transition hover:border-rose-500/70 hover:bg-rose-950/50 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <OctagonX className="h-3.5 w-3.5" />
+          <span>{node.isCancelling ? 'Stopping...' : 'Stop Agent'}</span>
+        </button>
+      )}
 
       {node.type !== 'Worker' && (
         <Handle
           type="source"
           position={Position.Bottom}
           className="!h-2 !w-2 !border-0 !bg-zinc-500"
-        />
-      )}
-
-      {node.type === 'Main' && (
-        <Handle
-          id="feedback-out"
-          type="source"
-          position={Position.Right}
-          className="!h-2 !w-2 !border-0 !bg-transparent"
         />
       )}
     </div>

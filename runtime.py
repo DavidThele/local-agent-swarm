@@ -135,6 +135,7 @@ AGENT_MODEL_DEFAULTS: dict[str, str] = {
     "main_orchestrator": GEMINI_4_HYDROGEN,
     "sub_orchestrator": GEMINI_4_HYDROGEN,
     "worker": GEMINI_4_HYDROGEN,
+    "quick_chat": GEMINI_4_HYDROGEN,
     "web_mcp": GEMINI_4_HYDROGEN,
 }
 
@@ -143,6 +144,7 @@ AGENT_THINKING_LEVEL_DEFAULTS: dict[str, str] = {
     "main_orchestrator": "High",
     "sub_orchestrator": "High",
     "worker": "Medium",
+    "quick_chat": "Medium",
     "web_mcp": "Medium",
 }
 
@@ -191,6 +193,26 @@ AGENT_COMMANDS: dict[str, tuple[str, ...]] = {
         "mark_done",
         "chrome",
         "wait_for_user",
+    ),
+    "quick_chat": (
+        "chat_title",
+        "search_db",
+        "spawn_agent",
+        "wait_for_agents",
+        "question",
+        "mark_done",
+        "chrome",
+        "wait_for_user",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "list_directory",
+        "find_files",
+        "search_code",
+        "list_backups",
+        "restore_backup",
+        "zsh",
     ),
     "web_mcp": (
         "search_db",

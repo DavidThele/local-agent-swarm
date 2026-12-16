@@ -12,6 +12,7 @@ class AgentType(str, Enum):
     MAIN_ORCHESTRATOR = "main_orchestrator"
     SUB_ORCHESTRATOR = "sub_orchestrator"
     WORKER = "worker"
+    QUICK_CHAT = "quick_chat"
     WEB_MCP = "web_mcp"
 
     @classmethod

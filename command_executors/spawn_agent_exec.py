@@ -7,6 +7,13 @@ def execute(attributes: dict, content: dict, context_state: dict) -> str:
     except ValueError as exc:
         return f"[Error] {exc}"
 
+    orchestration_mode = str(context_state.get("orchestration_mode", "full")).lower()
+    if orchestration_mode in ("half", "quick") and agent_type is AgentType.SUB_ORCHESTRATOR:
+        return (
+            f"[Error] Sub-Orchestrators are disabled in '{orchestration_mode}' orchestration mode. "
+            f"Spawn a <SpawnAgent type=\"worker\"> directly instead."
+        )
+
     instructions = ""
     agent_context = ""
     dod = ""

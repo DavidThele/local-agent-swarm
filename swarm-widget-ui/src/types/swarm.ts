@@ -1,5 +1,34 @@
 export type AgentType = 'Main' | 'Sub' | 'Worker';
 
+export type AgentRoleKey = 'main_orchestrator' | 'sub_orchestrator' | 'worker' | 'quick_chat';
+
+export type OrchestrationMode = 'quick' | 'half' | 'full';
+
+export type RouterBackend = 'web' | 'api';
+
+export type ThinkingLevel = 'Low' | 'Medium' | 'High' | 'Extra High';
+
+export interface ThinkingLevelsConfig {
+  quick_chat: ThinkingLevel;
+  main_orchestrator: ThinkingLevel;
+  sub_orchestrator: ThinkingLevel;
+  worker: ThinkingLevel;
+}
+
+export const DEFAULT_THINKING_LEVELS: ThinkingLevelsConfig = {
+  quick_chat: 'Medium',
+  main_orchestrator: 'High',
+  sub_orchestrator: 'High',
+  worker: 'Medium',
+};
+
+export const AVAILABLE_THINKING_LEVELS: ThinkingLevel[] = [
+  'Low',
+  'Medium',
+  'High',
+  'Extra High',
+];
+
 export type AgentStatus =
   | 'booting'
   | 'executing'
@@ -12,36 +41,65 @@ export type BlockerType = 'Security' | 'Question' | 'Action';
 export interface AgentNodeData extends Record<string, unknown> {
   agent_id: string;
   parent_id: string | null;
+  turn_id?: string;
   type: AgentType;
+  role_key?: string;
+  thinking_level?: string;
   status: AgentStatus;
   current_iteration: number;
   max_iterations: number;
   cost_usd: number;
   instructions: string;
   dod: string;
+  final_output?: string | null;
   active_blocker?: HITLBlocker | null;
-  error_line?: string;
+  error_line?: string | null;
+}
+
+export interface AgentIterationEvent {
+  id: string;
+  turn_id?: string;
+  agent_id: string;
+  iteration: number;
+  timestamp: string;
+  raw_output: string;
+  cost_usd: number;
+  thinking_sec: number;
+  commands_count: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  total_tokens?: number;
 }
 
 export interface CommandEvent {
   id: string;
+  turn_id?: string;
+  iteration?: number;
   timestamp: string;
   agent_id: string;
-  command_type:
-    | 'Zsh'
-    | 'WriteFile'
-    | 'ReadFile'
-    | 'Chrome'
-    | 'SearchDB'
-    | 'SpawnAgent'
-    | 'WaitForAgents'
-    | 'MarkDone'
-    | 'Cancel'
-    | 'Timeout';
+  command_type: string;
   attributes?: Record<string, string>;
   payload: string;
   result_output?: string;
   is_error?: boolean;
+}
+
+export interface ChatTurn {
+  turn_id: string;
+  turn_index: number;
+  label: string;
+  user_prompt: string;
+  attachments: string[];
+  orchestration_mode: OrchestrationMode;
+  router_backend?: RouterBackend;
+  status: 'running' | 'completed' | 'failed';
+  assistant_response: string;
+  assistant_summary?: string;
+  timestamp: string;
+  cost_usd: number;
+  duration_sec?: number;
+  root_agent_id?: string;
 }
 
 export interface HITLBlocker {
@@ -85,23 +143,21 @@ export interface AnalyzerReport {
 
 export type SwarmSocketEvent =
   | { type: 'SESSION_UPDATED'; payload: Partial<SessionSummary> }
+  | { type: 'TURN_STARTED'; payload: ChatTurn }
+  | {
+      type: 'TURN_COMPLETED';
+      payload: {
+        turn_id: string;
+        status: 'completed' | 'failed';
+        assistant_response: string;
+        assistant_summary?: string;
+        duration_sec?: number;
+      };
+    }
   | { type: 'AGENT_SPAWNED'; payload: AgentNodeData }
   | { type: 'AGENT_UPDATED'; payload: Partial<AgentNodeData> & { agent_id: string } }
+  | { type: 'AGENT_TURN'; payload: AgentIterationEvent }
   | { type: 'COMMAND_LOGGED'; payload: CommandEvent }
   | { type: 'HITL_REQUIRED'; payload: HITLBlocker }
   | { type: 'HITL_RESOLVED'; payload: { blocker_id: string; agent_id: string } }
   | { type: 'ANALYZER_REPORT'; payload: AnalyzerReport };
-
-export type MascotAnimationState =
-  | 'idle'                 // Row 1 (index 0): right - ScaleX flip
-  | 'running'              // Row 2 (index 1): right - ScaleX flip
-  | 'climbing'             // Row 3 (index 2): right - ScaleX flip for left/right wall
-  | 'running_canvas'       // Row 4 (index 3): down  - Rotate in 2D canvas pane
-  | 'running_acorn_canvas' // Row 5 (index 4): down  - Rotate in 2D canvas pane
-  | 'jumping'              // Row 6 (index 5): down  - Rotate during Z-axis bezel->canvas transition
-  | 'running_acorn_bezel'  // Row 7 (index 6): right - ScaleX flip on bezels
-  | 'burying'              // Row 8 (index 7): right - ScaleX flip
-  | 'pointing'             // Row 9 (index 8): right - ScaleX flip
-  | 'inspecting'           // Row 10 (index 9): right - ScaleX flip
-  | 'knocking'             // Row 11 (index 10): right - ScaleX flip
-  | 'munching';            // Row 12 (index 11): right - ScaleX flip
