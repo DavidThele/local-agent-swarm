@@ -49,11 +49,95 @@ export const DEFAULT_AGENT_MODELS: AgentModelsConfig = {
   worker: 'gemini-4-hydrogen',
 };
 
+export type AnalyzerSubagentKey =
+  | 'token_optimizer'
+  | 'efficiency_optimizer'
+  | 'latency_profiler'
+  | 'discovery_auditor'
+  | 'friction_auditor'
+  | 'batching_auditor'
+  | 'correctness_optimizer'
+  | 'verification_auditor'
+  | 'delegation_auditor'
+  | 'memory_skill_harvester'
+  | 'ux_auditor'
+  | 'security_auditor';
+
+export interface AnalyzerSubagentOption {
+  key: AnalyzerSubagentKey;
+  label: string;
+  description: string;
+}
+
+export const ANALYZER_SUBAGENT_OPTIONS: AnalyzerSubagentOption[] = [
+  {
+    key: 'token_optimizer',
+    label: 'Token Optimizer',
+    description: 'Audits input/output token spikes, context snowballing, and USD cost.',
+  },
+  {
+    key: 'efficiency_optimizer',
+    label: 'Efficiency Optimizer',
+    description: 'Finds wasted iterations, redundant work, retry loops, and serial bottlenecks.',
+  },
+  {
+    key: 'latency_profiler',
+    label: 'Latency Profiler',
+    description: 'Spots slow thinking turns, critical-path stragglers, and thinking-level overkill.',
+  },
+  {
+    key: 'discovery_auditor',
+    label: 'Discovery Auditor',
+    description: 'Audits recon-to-action ratio, repeated reads, and missing repo-map skills.',
+  },
+  {
+    key: 'friction_auditor',
+    label: 'Tooling & HITL Friction',
+    description: 'Flags preventable HITL pauses, shell rejections, and EditFile/XML retries.',
+  },
+  {
+    key: 'batching_auditor',
+    label: 'Batching Auditor',
+    description: 'Catches single-command turn chains that could have been batched in one turn.',
+  },
+  {
+    key: 'correctness_optimizer',
+    label: 'Correctness Optimizer',
+    description: 'Checks DoD adherence, unresolved command errors, and user-reported bugs.',
+  },
+  {
+    key: 'verification_auditor',
+    label: 'Verification Auditor',
+    description: 'Checks whether edits were verified with builds/tests before MarkDone.',
+  },
+  {
+    key: 'delegation_auditor',
+    label: 'Delegation Auditor',
+    description: 'Reviews orchestrator/worker hierarchy, parallelism, and context handoffs.',
+  },
+  {
+    key: 'memory_skill_harvester',
+    label: 'Memory & Skill Harvester',
+    description: 'Extracts durable preferences into AGENTS.md and reusable workflows into skills.',
+  },
+  {
+    key: 'ux_auditor',
+    label: 'Communication & UX',
+    description: 'Audits response clarity, follow-up friction, and unnecessary Question prompts.',
+  },
+  {
+    key: 'security_auditor',
+    label: 'Security & Sandbox',
+    description: 'Checks workspace boundary hygiene, safe tool usage, and secret safety.',
+  },
+];
+
 export interface AnalyzerSettingsConfig {
   orchestrator_model: string;
   orchestrator_thinking_level: ThinkingLevel;
   subagent_model: string;
   subagent_thinking_level: ThinkingLevel;
+  enabled_subagents: AnalyzerSubagentKey[];
 }
 
 export const DEFAULT_ANALYZER_SETTINGS: AnalyzerSettingsConfig = {
@@ -61,6 +145,19 @@ export const DEFAULT_ANALYZER_SETTINGS: AnalyzerSettingsConfig = {
   orchestrator_thinking_level: 'High',
   subagent_model: 'gemini-3.5-flash-lite',
   subagent_thinking_level: 'Low',
+  enabled_subagents: [
+    'efficiency_optimizer',
+    'latency_profiler',
+    'discovery_auditor',
+    'friction_auditor',
+    'batching_auditor',
+    'correctness_optimizer',
+    'verification_auditor',
+    'delegation_auditor',
+    'memory_skill_harvester',
+    'ux_auditor',
+    'security_auditor',
+  ],
 };
 
 export const DEFAULT_AVAILABLE_MODELS: ModelOption[] = [

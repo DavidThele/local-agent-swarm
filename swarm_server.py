@@ -49,7 +49,7 @@ from pipelines.log_ingestor_wrapper import (
     ingest_all_unprocessed_logs,
     process_log_file,
 )
-from pipelines.swarm_analyzer import analyze_session
+from pipelines.swarm_analyzer import ANALYZER_SUBAGENTS, analyze_session
 from runtime import (
     ANALYZER_ORCHESTRATOR_MODEL,
     ANALYZER_SUBAGENT_MODEL,
@@ -390,6 +390,7 @@ class AnalyzeSwarmReq(BaseModel):
     orchestrator_thinking_level: str | None = None
     subagent_model: str | None = None
     subagent_thinking_level: str | None = None
+    enabled_subagents: list[str] | None = None
 
 
 class CancelAgentReq(BaseModel):
@@ -480,12 +481,26 @@ class SaveUiSettingsReq(BaseModel):
     chrome_headless: bool | None = None
     thinking_levels: dict[str, str] | None = None
     agent_models: dict[str, str] | None = None
-    analyzer: dict[str, str] | None = None
+    analyzer: dict[str, Any] | None = None
 
 
-def _get_saved_analyzer_config() -> dict[str, str]:
-    saved = _load_ui_settings().get("analyzer")
+def _get_saved_analyzer_config() -> dict[str, Any]:
+    saved_root = _load_ui_settings()
+    saved = saved_root.get("analyzer")
     saved = saved if isinstance(saved, dict) else {}
+    raw_enabled = saved.get("enabled_subagents")
+    if isinstance(raw_enabled, list):
+        enabled = [s for s in ANALYZER_SUBAGENTS if s in {str(x).strip() for x in raw_enabled}]
+    else:
+        default_backend = str(
+            saved_root.get("router_backend")
+            or os.environ.get("PROMPT_ROUTER_BACKEND", DEFAULT_PROMPT_ROUTER_BACKEND)
+        ).strip().lower()
+        enabled = (
+            [s for s in ANALYZER_SUBAGENTS if s != "token_optimizer"]
+            if default_backend == "web"
+            else list(ANALYZER_SUBAGENTS)
+        )
     return {
         "orchestrator_model": str(
             saved.get("orchestrator_model") or ANALYZER_ORCHESTRATOR_MODEL
@@ -499,6 +514,7 @@ def _get_saved_analyzer_config() -> dict[str, str]:
         "subagent_thinking_level": str(
             saved.get("subagent_thinking_level") or "Low"
         ).strip(),
+        "enabled_subagents": enabled,
     }
 
 
@@ -570,7 +586,7 @@ def save_config_settings(req: SaveUiSettingsReq):
     if isinstance(req.agent_models, dict):
         patch["agent_models"] = req.agent_models
     if isinstance(req.analyzer, dict):
-        clean_analyzer = {
+        clean_analyzer: dict[str, Any] = {
             k: v.strip()
             for k, v in req.analyzer.items()
             if k in (
@@ -582,6 +598,11 @@ def save_config_settings(req: SaveUiSettingsReq):
             and isinstance(v, str)
             and v.strip()
         }
+        if isinstance(req.analyzer.get("enabled_subagents"), list):
+            requested = {str(x).strip() for x in req.analyzer["enabled_subagents"]}
+            clean_analyzer["enabled_subagents"] = [
+                s for s in ANALYZER_SUBAGENTS if s in requested
+            ]
         if clean_analyzer:
             patch["analyzer"] = clean_analyzer
     saved = _save_ui_settings(patch)
@@ -1049,6 +1070,7 @@ def deploy_swarm(req: DeploySwarmReq):
                     orchestrator_thinking_level=analyzer_cfg["orchestrator_thinking_level"],
                     subagent_model=analyzer_cfg["subagent_model"],
                     subagent_thinking_level=analyzer_cfg["subagent_thinking_level"],
+                    enabled_subagents=analyzer_cfg["enabled_subagents"],
                 )
                 if analysis.get("status") == "completed":
                     payload = _format_analyzer_payload(
@@ -1106,6 +1128,11 @@ def analyze_swarm_session(req: AnalyzeSwarmReq):
 
     started_at = time.time()
     analyzer_cfg = _get_saved_analyzer_config()
+    effective_enabled = (
+        req.enabled_subagents
+        if req.enabled_subagents is not None
+        else analyzer_cfg["enabled_subagents"]
+    )
     try:
         analysis = analyze_session(
             str(chat_dir),
@@ -1119,6 +1146,7 @@ def analyze_swarm_session(req: AnalyzeSwarmReq):
             subagent_thinking_level=(
                 req.subagent_thinking_level or analyzer_cfg["subagent_thinking_level"]
             ),
+            enabled_subagents=effective_enabled,
         )
     except Exception as exc:
         log(f"[SwarmServer] Analyzer failed for {target_chat_id}: {exc}", "error")

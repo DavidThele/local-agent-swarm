@@ -332,6 +332,7 @@ class LiveSwarmBridge implements ISwarmBridge {
         orchestrator_thinking_level: analyzerConfig?.orchestrator_thinking_level,
         subagent_model: analyzerConfig?.subagent_model,
         subagent_thinking_level: analyzerConfig?.subagent_thinking_level,
+        enabled_subagents: analyzerConfig?.enabled_subagents,
       }),
     });
     if (!res.ok) {

@@ -1118,6 +1118,11 @@ export const App: React.FC = () => {
               isAnalyzing={isAnalyzing}
               analyzerError={analyzerError}
               feedbackText={feedbackText}
+              routerBackend={routerBackend}
+              enabledSubagents={analyzerSettings.enabled_subagents}
+              onEnabledSubagentsChange={(next) =>
+                setAnalyzerSettings((prev) => ({ ...prev, enabled_subagents: next }))
+              }
               onFeedbackTextChange={setFeedbackText}
               onRunAnalyzer={handleRunAnalyzer}
               onOpenAnalyzerModal={() => setShowReportModal(true)}

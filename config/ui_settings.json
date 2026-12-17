@@ -15,11 +15,25 @@
     "worker": "gemini-4-hydrogen",
     "web_mcp": "gemini-4-hydrogen"
   },
-  "workspace_root": "/Users/davidthele",
+  "workspace_root": "/Users/davidthele/Documents/swarm_sandbox_test",
   "analyzer": {
     "orchestrator_model": "gemini-4-hydrogen",
     "orchestrator_thinking_level": "High",
     "subagent_model": "gemini-3.5-flash-lite",
-    "subagent_thinking_level": "Low"
-  }
+    "subagent_thinking_level": "Low",
+    "enabled_subagents": [
+      "efficiency_optimizer",
+      "latency_profiler",
+      "discovery_auditor",
+      "friction_auditor",
+      "batching_auditor",
+      "correctness_optimizer",
+      "verification_auditor",
+      "delegation_auditor",
+      "memory_skill_harvester",
+      "ux_auditor",
+      "security_auditor"
+    ]
+  },
+  "chrome_headless": false
 }

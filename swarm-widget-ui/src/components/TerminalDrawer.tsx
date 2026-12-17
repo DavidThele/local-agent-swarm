@@ -12,7 +12,15 @@ import {
   FileBarChart2,
   OctagonX,
 } from 'lucide-react';
-import { AgentNodeData, AnalyzerReport, CommandEvent, HITLBlocker } from '../types/swarm';
+import {
+  AgentNodeData,
+  ANALYZER_SUBAGENT_OPTIONS,
+  AnalyzerReport,
+  AnalyzerSubagentKey,
+  CommandEvent,
+  HITLBlocker,
+  RouterBackend,
+} from '../types/swarm';
 import { HitlActionCenter } from './HitlActionCenter';
 
 interface TerminalDrawerProps {
@@ -26,6 +34,9 @@ interface TerminalDrawerProps {
   isAnalyzing: boolean;
   analyzerError: string | null;
   feedbackText: string;
+  routerBackend: RouterBackend;
+  enabledSubagents: AnalyzerSubagentKey[];
+  onEnabledSubagentsChange: (next: AnalyzerSubagentKey[]) => void;
   onFeedbackTextChange: (value: string) => void;
   onRunAnalyzer: (feedback: string) => void;
   onOpenAnalyzerModal: () => void;
@@ -120,6 +131,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   isAnalyzing,
   analyzerError,
   feedbackText,
+  routerBackend,
+  enabledSubagents,
+  onEnabledSubagentsChange,
   onFeedbackTextChange,
   onRunAnalyzer,
   onOpenAnalyzerModal,
@@ -195,13 +209,100 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             </label>
             <textarea
               id="swarm-feedback-input"
-              rows={6}
+              rows={4}
               value={feedbackText}
               onChange={(e) => onFeedbackTextChange(e.target.value)}
               disabled={isAnalyzing}
               placeholder="e.g., Prefer uv over pip, keep responses concise, or note a mistake a worker made..."
               className="w-full resize-none rounded-xl border border-zinc-800 bg-[#131318] p-3 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 focus:border-zinc-600 focus:outline-none disabled:opacity-60"
             />
+          </div>
+
+          {/* Per-Analyzer Toggle Controls */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-zinc-400">
+                Analyzers ({enabledSubagents.length}/{ANALYZER_SUBAGENT_OPTIONS.length})
+              </span>
+              <div className="flex items-center gap-2 text-[10.5px]">
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() =>
+                    onEnabledSubagentsChange(ANALYZER_SUBAGENT_OPTIONS.map((o) => o.key))
+                  }
+                  className="text-zinc-500 transition hover:text-zinc-200 disabled:opacity-40"
+                >
+                  All
+                </button>
+                <span className="text-zinc-700">·</span>
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => onEnabledSubagentsChange([])}
+                  className="text-zinc-500 transition hover:text-zinc-200 disabled:opacity-40"
+                >
+                  None
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              {ANALYZER_SUBAGENT_OPTIONS.map((opt) => {
+                const enabled = enabledSubagents.includes(opt.key);
+                const toggle = () => {
+                  if (isAnalyzing) return;
+                  if (enabled) {
+                    onEnabledSubagentsChange(enabledSubagents.filter((k) => k !== opt.key));
+                  } else {
+                    const nextSet = new Set([...enabledSubagents, opt.key]);
+                    onEnabledSubagentsChange(
+                      ANALYZER_SUBAGENT_OPTIONS.map((o) => o.key).filter((k) => nextSet.has(k))
+                    );
+                  }
+                };
+
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    disabled={isAnalyzing}
+                    onClick={toggle}
+                    className={`flex w-full items-start justify-between gap-2.5 rounded-xl border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-55 ${
+                      enabled
+                        ? 'border-zinc-700/90 bg-[#15151C] text-zinc-100'
+                        : 'border-zinc-800/70 bg-[#101014] text-zinc-500 hover:border-zinc-800'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11.5px] font-medium">{opt.label}</span>
+                        {opt.key === 'token_optimizer' && routerBackend === 'web' && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.2 font-mono text-[9.5px] text-zinc-400">
+                            $0 Web
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[10.5px] leading-snug text-zinc-500">
+                        {opt.description}
+                      </p>
+                    </div>
+
+                    <span
+                      className={`mt-0.5 flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition ${
+                        enabled ? 'bg-zinc-200 justify-end' : 'bg-zinc-800 justify-start'
+                      }`}
+                    >
+                      <span
+                        className={`h-3 w-3 rounded-full transition ${
+                          enabled ? 'bg-zinc-950' : 'bg-zinc-500'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {analyzerError && (
@@ -214,7 +315,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             type="button"
             disabled={isAnalyzing}
             onClick={() => onRunAnalyzer(feedbackText)}
-            className="flex h-9 w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-4 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+            className="flex h-11 shrink-0 w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-4 text-xs font-semibold text-zinc-950 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isAnalyzing ? (
               <>
@@ -233,7 +334,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             <button
               type="button"
               onClick={onOpenAnalyzerModal}
-              className="flex h-9 w-full items-center justify-center gap-2 rounded-xl border border-zinc-800 bg-[#131318] px-4 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-white"
+              className="flex h-10 shrink-0 w-full items-center justify-center gap-2 rounded-xl border border-zinc-800 bg-[#131318] px-4 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-white"
             >
               <FileBarChart2 className="h-3.5 w-3.5 text-emerald-400" />
               <span>View Last Report ({analyzerReport.efficiency_score})</span>

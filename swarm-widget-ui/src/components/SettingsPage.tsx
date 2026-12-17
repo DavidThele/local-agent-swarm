@@ -455,7 +455,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-zinc-200">Analyzer Subagents</div>
                 <div className="text-[11px] text-zinc-500">
-                  Parallel specialist auditors (efficiency, correctness, delegation, memory, bloat).
+                  Parallel specialist auditors (efficiency, latency, discovery, friction, batching, correctness, verification, delegation, memory, UX, security).
                 </div>
               </div>
 

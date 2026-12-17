@@ -22,10 +22,16 @@ ALLOWED_ROLE_PROMPTS = ("main_orchestrator", "sub_orchestrator", "worker")
 ANALYZER_SUBAGENTS = (
     "token_optimizer",
     "efficiency_optimizer",
+    "latency_profiler",
+    "discovery_auditor",
+    "friction_auditor",
+    "batching_auditor",
     "correctness_optimizer",
+    "verification_auditor",
     "delegation_auditor",
     "memory_skill_harvester",
-    "bloat_pruner",
+    "ux_auditor",
+    "security_auditor",
 )
 
 _ROLE_SORT_ORDER = {
@@ -281,10 +287,16 @@ def _build_session_header(chat_dir: Path, traces: list[dict]) -> str:
         for t in traces
         for ev in (t.get("events", []) or [])
     )
+    total_thinking_sec = sum(
+        float(ev.get("turn_thinking_sec", 0.0) or 0.0)
+        for t in traces
+        for ev in (t.get("events", []) or [])
+    )
     token_part = f" | total_tokens={total_tokens:,}" if total_tokens else ""
+    think_part = f" | total_think={total_thinking_sec:.1f}s" if total_thinking_sec > 0 else ""
     return (
         f"Session: {chat_dir.name} | status={overall_status} | agents={len(traces)} "
-        f"| total_iters={total_iters} | total_cost=${total_cost:.4f}{token_part}"
+        f"| total_iters={total_iters} | total_cost=${total_cost:.4f}{think_part}{token_part}"
     )
 
 
@@ -310,9 +322,11 @@ def _format_session_digest(
         cost = float(t.get("total_cost_usd", 0.0))
 
         events = t.get("events", []) or []
+        a_think_sec = sum(float(ev.get("turn_thinking_sec", 0.0) or 0.0) for ev in events)
+        think_hdr = f" | think={a_think_sec:.1f}s" if a_think_sec > 0 else ""
         agent_header = (
             f"## Agent {aid} ({atype}) | parent={parent} | status={status} "
-            f"| iters={iters}/{max_iters} | cost=${cost:.4f}"
+            f"| iters={iters}/{max_iters} | cost=${cost:.4f}{think_hdr}"
         )
         if include_token_stats:
             a_in = sum(int(ev.get("input_tokens", 0) or 0) for ev in events)
@@ -345,6 +359,10 @@ def _format_session_digest(
                 action_str = "(no valid XML command parsed)"
 
             parts = [f"- Turn {it_num}: {action_str}"]
+
+            turn_think_sec = float(ev.get("turn_thinking_sec", 0.0) or 0.0)
+            if turn_think_sec > 0:
+                parts.append(f"think={turn_think_sec:.1f}s")
 
             if include_token_stats:
                 in_tok = int(ev.get("input_tokens", 0) or 0)
@@ -644,23 +662,19 @@ def _build_subagent_prompts(
                 f"{debug_logs_block}"
                 f"{feedback_xml}"
             )
-        elif name == "correctness_optimizer":
+        elif name in ("correctness_optimizer", "verification_auditor", "friction_auditor", "ux_auditor", "security_auditor"):
             body = (
                 f"<CurrentAgentsMd>\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
+                f"<CurrentRolePrompts>\n{role_prompts_xml}\n</CurrentRolePrompts>\n\n"
+                f"<ExistingSkills>{skills_str}</ExistingSkills>\n\n"
                 f"<SessionDigest>\n{correctness_digest}\n</SessionDigest>\n\n"
                 f"{debug_logs_block}"
                 f"{feedback_xml}"
             )
-        elif name == "bloat_pruner":
-            body = (
-                f"<SessionSummary>{session_header}</SessionSummary>\n\n"
-                f"<CurrentAgentsMd chars=\"{len(current_agents_md)}\">\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
-                f"<CurrentRolePrompts>\n{role_prompts_xml}\n</CurrentRolePrompts>\n\n"
-                f"<ExistingSkills>{skills_str}</ExistingSkills>\n\n"
-            )
-        elif name == "memory_skill_harvester":
+        elif name in ("memory_skill_harvester", "discovery_auditor"):
             body = (
                 f"<CurrentAgentsMd>\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
+                f"<CurrentRolePrompts>\n{role_prompts_xml}\n</CurrentRolePrompts>\n\n"
                 f"<ExistingSkills>{skills_str}</ExistingSkills>\n\n"
                 f"<SessionDigest>\n{base_digest}\n</SessionDigest>\n\n"
                 f"{debug_logs_block}"
@@ -710,6 +724,7 @@ def analyze_session(
     orchestrator_thinking_level: str | None = None,
     subagent_model: str | None = None,
     subagent_thinking_level: str | None = None,
+    enabled_subagents: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     # Capture EOF before SwarmAnalyzer writes its own diagnostic lines
     analyzer_start_offset = get_debug_log_offset()
@@ -786,43 +801,50 @@ def analyze_session(
 
     cleaned_feedback = (user_feedback or "").strip()
 
-    # Skip token/cost optimizer when Web mode ($0) is selected
-    if effective_backend == "web":
+    # Determine which specialist subagents to run
+    if enabled_subagents is not None:
+        requested_set = {str(name).strip() for name in enabled_subagents}
+        active_subagents = tuple(name for name in ANALYZER_SUBAGENTS if name in requested_set)
+        skipped = [name for name in ANALYZER_SUBAGENTS if name not in requested_set]
+        if skipped:
+            log(f"[SwarmAnalyzer] Skipping disabled subagent(s): {', '.join(skipped)}", "info")
+    elif effective_backend == "web":
         active_subagents = tuple(name for name in ANALYZER_SUBAGENTS if name != "token_optimizer")
         log("[SwarmAnalyzer] Skipping 'token_optimizer' (Web backend selected = $0 cost).", "info")
     else:
         active_subagents = ANALYZER_SUBAGENTS
 
-    # 1. Run specialist subagents in parallel on GEMINI_3_5_FLASH_LITE
-    subagent_prompts = _build_subagent_prompts(
-        session_header=session_header,
-        base_digest=base_digest,
-        token_digest=token_digest,
-        correctness_digest=correctness_digest,
-        debug_logs_xml=debug_logs_xml,
-        current_agents_md=current_agents_md,
-        role_prompts_xml=role_prompts_xml,
-        existing_skills=existing_skills,
-        cleaned_feedback=cleaned_feedback,
-        active_subagents=active_subagents,
-    )
-
+    # 1. Run enabled specialist subagents in parallel
     subagent_reports: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=max(1, len(active_subagents))) as pool:
-        future_map = {
-            pool.submit(
-                _run_subagent,
-                name,
-                prompt,
-                effective_backend,
-                resolved_sub_model,
-                resolved_sub_thinking,
-            ): name
-            for name, prompt in subagent_prompts.items()
-        }
-        for future in as_completed(future_map):
-            name = future_map[future]
-            subagent_reports[name] = future.result()
+    if active_subagents:
+        subagent_prompts = _build_subagent_prompts(
+            session_header=session_header,
+            base_digest=base_digest,
+            token_digest=token_digest,
+            correctness_digest=correctness_digest,
+            debug_logs_xml=debug_logs_xml,
+            current_agents_md=current_agents_md,
+            role_prompts_xml=role_prompts_xml,
+            existing_skills=existing_skills,
+            cleaned_feedback=cleaned_feedback,
+            active_subagents=active_subagents,
+        )
+
+        with ThreadPoolExecutor(max_workers=max(1, len(active_subagents))) as pool:
+            future_map = {
+                pool.submit(
+                    _run_subagent,
+                    name,
+                    prompt,
+                    effective_backend,
+                    resolved_sub_model,
+                    resolved_sub_thinking,
+                ): name
+                for name, prompt in subagent_prompts.items()
+            }
+            for future in as_completed(future_map):
+                name = future_map[future]
+                subagent_reports[name] = future.result()
 
     subagents_total_cost = sum(
         float(rep.get("cost_usd", 0.0)) for rep in subagent_reports.values()
