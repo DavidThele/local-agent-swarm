@@ -19,6 +19,7 @@ from runtime import (
     CHROME_EXEC_CDP_PORT,
     CHROME_EXEC_LAUNCH_MAX_ATTEMPTS,
     CHROME_EXEC_PROFILE_DIR,
+    CHROME_HEADLESS_DEFAULT,
 )
 
 # Global state to persist the browser connection across agent turns
@@ -26,6 +27,30 @@ _PLAYWRIGHT: Playwright | None = None
 _BROWSER: Browser | None = None
 _CONTEXT: BrowserContext | None = None
 _PAGE: Page | None = None
+_HEADLESS: bool = CHROME_HEADLESS_DEFAULT
+_RUNNING_HEADLESS: bool | None = None
+
+
+def get_headless() -> bool:
+    return _HEADLESS
+
+
+def set_headless(headless: bool) -> bool:
+    global _HEADLESS, _RUNNING_HEADLESS
+    new_val = bool(headless)
+    if new_val == _HEADLESS:
+        return _HEADLESS
+    _HEADLESS = new_val
+    if _RUNNING_HEADLESS is not None and _RUNNING_HEADLESS != new_val:
+        try:
+            if _BROWSER is not None and _BROWSER.is_connected():
+                cdp = _BROWSER.new_browser_cdp_session()
+                cdp.send("Browser.close")
+        except Exception:
+            pass
+        shutdown()
+        _RUNNING_HEADLESS = None
+    return _HEADLESS
 
 # Injected JS to clear old markers, find interactive elements, tag them with IDs, and draw overlays
 DOM_SCRIPT = """
@@ -71,6 +96,7 @@ DOM_SCRIPT = """
 
 def launch_chrome_if_needed():
     """Checks if the debug port is open. If not, spawns Chrome and waits for it to load."""
+    global _RUNNING_HEADLESS
     port = CHROME_EXEC_CDP_PORT
     url = f"http://localhost:{port}/json/version"
     
@@ -81,7 +107,8 @@ def launch_chrome_if_needed():
     except urllib.error.URLError:
         pass
         
-    log("[Chrome] Starting new Chrome instance with agent profile...", "info")
+    mode_label = "headless" if _HEADLESS else "headed"
+    log(f"[Chrome] Starting new {mode_label} Chrome instance with agent profile...", "info")
     chrome_path = CHROME_BINARY
     profile_dir = str(CHROME_EXEC_PROFILE_DIR.expanduser())
     os.makedirs(profile_dir, exist_ok=True)
@@ -91,8 +118,10 @@ def launch_chrome_if_needed():
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
-        "--no-default-browser-check"
+        "--no-default-browser-check",
     ]
+    if _HEADLESS:
+        cmd.extend(["--headless=new", "--disable-gpu"])
     
     # Launch in the background
     subprocess.Popen(
@@ -107,7 +136,8 @@ def launch_chrome_if_needed():
         try:
             urllib.request.urlopen(url, timeout=1)
             time.sleep(0.5)  # Give Playwright a moment to sync with the new process
-            log("[Chrome] Browser loaded and ready.", "success")
+            _RUNNING_HEADLESS = _HEADLESS
+            log(f"[Chrome] Browser loaded and ready ({mode_label}).", "success")
             return
         except urllib.error.URLError:
             time.sleep(0.5)

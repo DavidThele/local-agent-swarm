@@ -3,14 +3,17 @@ import inspect
 import json
 import os
 import queue
+import re
 import threading
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from infrastructure import ui_bridge
+from infrastructure.api_prompt_router import RateLimitExhaustedError
 from infrastructure.concurrency import (
     cancel_agent_tree,
+    cancel_all_agents,
     get_cancel_reason,
     register_agent,
     unregister_agent,
@@ -358,6 +361,12 @@ def run_agent(
         or thinking_overrides.get(ui_role.lower())
         or agent_type.thinking_level
     )
+    model_overrides = chat_context_state.get("agent_models") or {}
+    resolved_model = (
+        model_overrides.get(agent_type.value)
+        or model_overrides.get(ui_role.lower())
+        or agent_type.model
+    )
 
     ui_bridge.emit(
         "AGENT_SPAWNED",
@@ -367,6 +376,7 @@ def run_agent(
             "turn_id": turn_id,
             "type": ui_role,
             "role_key": agent_type.value,
+            "model": resolved_model,
             "thinking_level": resolved_thinking_level,
             "status": "booting",
             "current_iteration": 0,
@@ -405,6 +415,8 @@ def run_agent(
             "COMMAND_LOGGED",
             {
                 "id": f"cmd_{uuid.uuid4().hex[:8]}",
+                "turn_id": turn_id,
+                "iteration": iter_num,
                 "timestamp": datetime.now().strftime("%H:%M:%S"),
                 "agent_id": agent_id,
                 "command_type": abort_kind,
@@ -418,6 +430,7 @@ def run_agent(
             "AGENT_UPDATED",
             {
                 "agent_id": agent_id,
+                "turn_id": turn_id,
                 "status": "failed",
                 "current_iteration": iter_num,
                 "cost_usd": round(cumulative_cost, 4),
@@ -429,6 +442,7 @@ def run_agent(
             "status": "failed",
             "cancelled": abort_kind == "Cancel",
             "timed_out": abort_kind == "Timeout",
+            "rate_limited": abort_kind == "RateLimit",
             "result": error_msg,
         }
 
@@ -458,7 +472,7 @@ def run_agent(
                 "to name this conversation directory.\n"
             )
 
-        model_to_use = agent_type.model
+        model_to_use = resolved_model
         thinking_level_to_use = resolved_thinking_level
 
         # -------------------------------------------------------------------------
@@ -631,9 +645,13 @@ def run_agent(
                 log(f"  [{agent_id}] -> Executing <{cmd.command}>...", "system")
 
                 try:
-                    module_name = ''.join(['_'+c.lower() if c.isupper() else c for c in cmd.command]).lstrip('_') + "_exec"
+                    command_name = re.sub(
+                        r"(?<=[a-z0-9])([A-Z])",
+                        r"_\1",
+                        re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", cmd.command),
+                    ).lower()
+                    module_name = f"{command_name}_exec"
                     allowed_commands = agent_type.commands
-                    command_name = module_name.removesuffix("_exec")
                     if command_name not in allowed_commands:
                         results_string += (
                             f"[Error] Command <{cmd.command}> is not allowed for role "
@@ -762,6 +780,20 @@ def run_agent(
         return _abort_agent(
             "Timeout",
             f"[Error] Agent '{agent_id}' exceeded its active thinking timeout ({budget_label}).",
+            current_iter,
+        )
+    except RateLimitExhaustedError as exc:
+        if exc.is_quota_exhausted:
+            cancel_all_agents(reason=f"API quota/credits exhausted: {exc}")
+        return _abort_agent(
+            "RateLimit",
+            f"[Error] Agent '{agent_id}' hit API rate limit / quota exhaustion: {exc}",
+            current_iter,
+        )
+    except Exception as exc:
+        return _abort_agent(
+            "Error",
+            f"[Error] Agent '{agent_id}' encountered an unhandled error: {type(exc).__name__}: {exc}",
             current_iter,
         )
     finally:

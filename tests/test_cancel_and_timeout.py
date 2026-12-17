@@ -269,3 +269,125 @@ def test_thinking_timeout_triggers_on_long_llm_call(tmp_path):
     assert res["status"] == "failed"
     assert res["timed_out"] is True
     assert "exceeded its active thinking timeout" in res["result"]
+
+
+def test_worker_rate_limit_unblocks_parent_orchestrator(tmp_path):
+    """Transient 429 exhaustion fails the worker cleanly and lets the parent orchestrator continue."""
+    from infrastructure.api_prompt_router import RateLimitExhaustedError
+
+    parent_seen_worker_error = False
+
+    def fake_send_prompt(prompt_text, model, chat_history=None, google_search=False, cancel_event=None):
+        nonlocal parent_seen_worker_error
+        if "Worker task" in prompt_text:
+            raise RateLimitExhaustedError("429 RESOURCE_EXHAUSTED (RPM)", is_quota_exhausted=False)
+        if "ASYNC CHILD AGENT COMPLETED" in prompt_text and "429 RESOURCE_EXHAUSTED" in prompt_text:
+            parent_seen_worker_error = True
+            return "<MarkDone><Summary>Handled worker 429</Summary></MarkDone>", chat_history or [], {"total_cost": 0.0}
+        return (
+            '<SpawnAgent type="worker"><Instructions>Worker task</Instructions><DoD>Done</DoD></SpawnAgent>'
+            '<WaitForAgents mode="all" />',
+            chat_history or [],
+            {"total_cost": 0.0},
+        )
+
+    state = _make_state(tmp_path)
+    with patch.object(agent_loop, "send_prompt", side_effect=fake_send_prompt), \
+         patch.object(agent_loop, "load_prompt", return_value="SYS"):
+        res = agent_loop.run_agent(
+            agent_type=AgentType.MAIN_ORCHESTRATOR,
+            instructions="Handle worker 429",
+            context="",
+            dod="Done",
+            chat_context_state=state,
+            agent_id="main",
+        )
+
+    assert res["status"] == "success"
+    assert parent_seen_worker_error is True
+
+
+def test_hard_quota_exhaustion_cancels_entire_run(tmp_path):
+    """Hard billing/credit exhaustion cancels the whole swarm instead of hanging or looping."""
+    from infrastructure.api_prompt_router import RateLimitExhaustedError
+
+    def fake_send_prompt(prompt_text, model, chat_history=None, google_search=False, cancel_event=None):
+        if "Worker task" in prompt_text:
+            raise RateLimitExhaustedError("Billing credit exhausted", is_quota_exhausted=True)
+        return (
+            '<SpawnAgent type="worker"><Instructions>Worker task</Instructions><DoD>Done</DoD></SpawnAgent>'
+            '<WaitForAgents mode="all" />',
+            chat_history or [],
+            {"total_cost": 0.0},
+        )
+
+    state = _make_state(tmp_path)
+    with patch.object(agent_loop, "send_prompt", side_effect=fake_send_prompt), \
+         patch.object(agent_loop, "load_prompt", return_value="SYS"):
+        res = agent_loop.run_agent(
+            agent_type=AgentType.MAIN_ORCHESTRATOR,
+            instructions="Quota test",
+            context="",
+            dod="Done",
+            chat_context_state=state,
+            agent_id="main",
+        )
+
+    assert res["status"] == "failed"
+    assert res["cancelled"] is True
+    assert "quota/credits exhausted" in res["result"]
+
+
+def test_search_db_command_name_resolves_for_main_orchestrator(tmp_path):
+    """<SearchDB> must map to 'search_db' (not 'search_d_b') so Main Orchestrator can execute it."""
+    calls = {"n": 0}
+    seen_env = []
+
+    def fake_send_prompt(prompt_text, model, chat_history=None, google_search=False, cancel_event=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return '<SearchDB n_results="2"><Query>hello</Query></SearchDB>', chat_history or [], {"total_cost": 0.0}
+        seen_env.append(prompt_text)
+        return "<MarkDone><Summary>Done</Summary></MarkDone>", chat_history or [], {"total_cost": 0.0}
+
+    state = _make_state(tmp_path)
+    with patch.object(agent_loop, "send_prompt", side_effect=fake_send_prompt), \
+         patch.object(agent_loop, "load_prompt", return_value="SYS"), \
+         patch("command_executors.search_db_exec.execute", return_value="mock db result") as mock_search:
+        res = agent_loop.run_agent(
+            agent_type=AgentType.MAIN_ORCHESTRATOR,
+            instructions="Search test",
+            context="",
+            dod="Done",
+            chat_context_state=state,
+            agent_id="main",
+        )
+
+    assert res["status"] == "success"
+    mock_search.assert_called_once()
+    assert any("mock db result" in s for s in seen_env)
+
+
+def test_zsh_blacklisted_operators_require_hitl_review_and_run_when_approved(tmp_path):
+    """Blacklisted shell operators prompt the user for approval instead of auto-rejecting."""
+    from command_executors import zsh_exec
+
+    ctx = {"workspace_root": str(tmp_path), "worker_id": "worker_test"}
+
+    # 1. User denies -> denied
+    with patch("command_executors.zsh_exec.ui_bridge.is_ui_active", return_value=True), \
+         patch("command_executors.zsh_exec.ui_bridge.request_hitl", return_value={"action": "deny"}) as mock_hitl:
+        out_deny = zsh_exec.execute({}, {"Command": "echo first && echo second"}, ctx)
+
+    assert "denied by user" in out_deny.lower()
+    mock_hitl.assert_called_once()
+    assert "blacklisted" in mock_hitl.call_args.kwargs["prompt_text"].lower()
+
+    # 2. User approves -> executes via zsh -c so shell operators work
+    with patch("command_executors.zsh_exec.ui_bridge.is_ui_active", return_value=True), \
+         patch("command_executors.zsh_exec.ui_bridge.request_hitl", return_value={"action": "approve"}) as mock_hitl:
+        out_ok = zsh_exec.execute({}, {"Command": "echo first && echo second"}, ctx)
+
+    mock_hitl.assert_called_once()
+    assert "first" in out_ok and "second" in out_ok
+

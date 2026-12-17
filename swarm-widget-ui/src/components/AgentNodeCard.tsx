@@ -30,10 +30,14 @@ function humanRoleTitle(node: AgentFlowNodeData): string {
   return 'Worker';
 }
 
-export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
+const AgentNodeCardComponent: React.FC<NodeProps> = ({ data, selected }) => {
   const node = data as unknown as AgentFlowNodeData;
   const isExpanded = Boolean(node.isExpanded);
   const hasBlocker = Boolean(node.active_blocker);
+  const costUsd =
+    typeof node.cost_usd === 'number' && Number.isFinite(node.cost_usd) ? node.cost_usd : 0;
+  const currentIter = node.current_iteration ?? 0;
+  const maxIter = node.max_iterations ?? 0;
   const isActive =
     node.status === 'booting' || node.status === 'executing' || node.status === 'waiting';
 
@@ -76,7 +80,7 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
     return (
       <div
         data-agent-node={node.agent_id}
-        className={`relative w-[228px] cursor-pointer rounded-xl border px-3 py-2.5 text-left shadow-lg transition-all ${borderClass} ${
+        className={`relative w-[228px] cursor-pointer rounded-xl border px-3 py-2.5 text-left shadow-lg transition-colors ${borderClass} ${
           selected ? 'ring-1 ring-zinc-300/40' : ''
         }`}
       >
@@ -126,7 +130,7 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
             {statusLabel}
           </span>
           <span className="font-mono text-[10px] text-zinc-500">
-            Step {node.current_iteration} • ${node.cost_usd.toFixed(2)}
+            Step {currentIter} • ${costUsd.toFixed(2)}
           </span>
         </div>
 
@@ -147,7 +151,7 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
   return (
     <div
       data-agent-node={node.agent_id}
-      className={`relative w-[290px] rounded-xl border p-3.5 text-left shadow-2xl transition-all ${borderClass} ${
+      className={`relative w-[290px] rounded-xl border p-3.5 text-left shadow-2xl transition-colors ${borderClass} ${
         selected ? 'ring-1 ring-zinc-300/40' : ''
       }`}
     >
@@ -223,7 +227,7 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
       {/* Footer Metrics */}
       <div className="mt-3 flex items-center justify-between border-t border-zinc-800/80 pt-2 font-mono text-[10.5px] text-zinc-400">
         <div className="flex items-center gap-2">
-          <span>${node.cost_usd.toFixed(3)}</span>
+          <span>${costUsd.toFixed(3)}</span>
           {node.thinking_level && (
             <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[9.5px] text-zinc-400">
               {node.thinking_level}
@@ -231,7 +235,7 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
           )}
         </div>
         <span className={node.status === 'failed' ? 'text-rose-400' : 'text-zinc-400'}>
-          Step {node.current_iteration}/{node.max_iterations}
+          Step {currentIter}/{maxIter}
         </span>
       </div>
 
@@ -261,3 +265,5 @@ export const AgentNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
     </div>
   );
 };
+
+export const AgentNodeCard = React.memo(AgentNodeCardComponent);

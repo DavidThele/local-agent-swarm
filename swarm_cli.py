@@ -1,11 +1,13 @@
+import json
 import os
 import sys
 import queue
+from datetime import datetime
 from pathlib import Path
 from infrastructure.workspace import create_chat_instance
 from infrastructure.agent_loop import run_agent
 from infrastructure.agent_types import AgentType
-from infrastructure.logging import log
+from infrastructure.logging import get_debug_log_offset, log
 from pipelines.swarm_analyzer import analyze_session
 from runtime import CLI_MENU_VIEWPORT_HEIGHT, GLOBAL_ROOT
 
@@ -16,6 +18,7 @@ def start_swarm_session(user_prompt: str, chat_id: str = "", run_optimizer: bool
     """
     auto_title = (chat_id == "")
     chat_id, local_chat_dir = create_chat_instance(chat_id=chat_id)
+    debug_log_start_offset = get_debug_log_offset()
     
     chat_context_state = {
         "chat_id": chat_id,
@@ -38,9 +41,31 @@ def start_swarm_session(user_prompt: str, chat_id: str = "", run_optimizer: bool
     )
     
     final_chat_id = chat_context_state.get("chat_id", chat_id)
-    final_chat_dir = chat_context_state.get("local_chat_dir", str(local_chat_dir))
+    final_chat_dir = Path(chat_context_state.get("local_chat_dir", str(local_chat_dir)))
     
     log(f"\n[SwarmCLI] Session {final_chat_id} finished with status: {result['status']}", "success")
+    debug_log_end_offset = get_debug_log_offset()
+
+    try:
+        turns_path = final_chat_dir / "turns.json"
+        turns_list = json.loads(turns_path.read_text(encoding="utf-8")) if turns_path.exists() else []
+        if not isinstance(turns_list, list):
+            turns_list = []
+        turn_index = len(turns_list) + 1
+        turns_list.append({
+            "turn_id": f"turn_{turn_index}",
+            "turn_index": turn_index,
+            "label": f"{turn_index}. {user_prompt[:32]}",
+            "user_prompt": user_prompt,
+            "status": "completed" if result.get("status") == "success" else "failed",
+            "timestamp": datetime.now().strftime("%H:%M"),
+            "debug_log_start_offset": debug_log_start_offset,
+            "debug_log_end_offset": debug_log_end_offset,
+        })
+        turns_path.write_text(json.dumps(turns_list, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
     print(result["result"])
 
     # Ask interactively if run_optimizer wasn't explicitly set to True/False
@@ -49,7 +74,7 @@ def start_swarm_session(user_prompt: str, chat_id: str = "", run_optimizer: bool
 
     if run_optimizer:
         try:
-            analyze_session(final_chat_dir)
+            analyze_session(str(final_chat_dir))
         except Exception as e:
             log(f"[SwarmCLI] Optimizer post-mortem failed: {e}", "warning")
 

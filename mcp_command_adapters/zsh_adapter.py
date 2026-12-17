@@ -11,10 +11,10 @@ from ._common import MCPContext, check_executor_result, register_tool, tool_kwar
 def register(mcp: Any, ctx: MCPContext) -> None:
     @register_tool(mcp, **tool_kwargs(read_only=False, destructive=True, idempotent=False))
     def zsh(command: str, timeout: int = 30) -> str:
-        """Execute a command inside the workspace root (`shell=False`).
+        """Execute a command inside the workspace root.
 
-        Shell operators (`;`, `&&`, `|`, redirects, subshells) are blocked.
-        Non-whitelisted commands trigger an upper-right macOS HUD approval modal.
+        Non-whitelisted commands and commands containing blacklisted operators/tokens
+        pause and trigger human-in-the-loop approval before execution.
         """
         result = zsh_exec.execute(
             {"timeout": timeout},

@@ -28,14 +28,19 @@ from infrastructure.agent_loop import (
     MAX_WORKER_ITERATIONS,
     run_agent,
 )
-from infrastructure.agent_types import AGENT_THINKING_LEVEL_DEFAULTS, AgentType
+from infrastructure.agent_types import (
+    AGENT_MODEL_DEFAULTS,
+    AGENT_THINKING_LEVEL_DEFAULTS,
+    AgentType,
+)
 from infrastructure.concurrency import (
     cancel_agent_tree,
     cancel_all_agents,
     terminate_all_subprocesses,
     wait_for_active_agents,
 )
-from infrastructure.logging import log
+from infrastructure.logging import get_debug_log_offset, log
+from infrastructure.models import MODELS_CONFIG
 from infrastructure.parser import parse_llm_output
 from infrastructure.workspace import create_chat_instance, init_global_workspace
 from pipelines.swarm_analyzer import analyze_session
@@ -307,6 +312,7 @@ class DeploySwarmReq(BaseModel):
     chat_id: str | None = None
     orchestration_mode: str = "quick"  # "quick" | "half" | "full"
     thinking_levels: dict[str, str] | None = None
+    agent_models: dict[str, str] | None = None
     router_backend: str | None = None  # "web" | "api"
     turn_id: str | None = None
     run_optimizer: bool = False
@@ -332,6 +338,44 @@ class CancelAgentReq(BaseModel):
 from infrastructure.workspace import IGNORED_DIRS as _IGNORED_DIRS
 
 
+def _format_model_labels(model_id: str) -> tuple[str, str]:
+    """Converts a model ID like 'gemini-4-hydrogen' into ('Gemini 4 Hydrogen', 'Hydrogen')."""
+    cleaned = model_id.removesuffix("-preview")
+    tokens = cleaned.split("-")
+    pretty_tokens = []
+    for tok in tokens:
+        if tok.lower() == "gemini":
+            pretty_tokens.append("Gemini")
+        else:
+            pretty_tokens.append(tok.capitalize())
+    full_label = " ".join(pretty_tokens)
+    short_tokens = [t for t in pretty_tokens if t != "Gemini"]
+    if len(short_tokens) == 2 and short_tokens[0] == "4":
+        short_label = short_tokens[1]  # Argon, Carbon, Hydrogen
+    else:
+        short_label = " ".join(short_tokens) or full_label
+    return full_label, short_label
+
+
+def _get_available_agent_models() -> list[dict[str, str]]:
+    """Returns text/reasoning models from MODELS_CONFIG suitable for agent execution."""
+    models: list[dict[str, str]] = []
+    for info in MODELS_CONFIG.values():
+        model_id = str(info.get("model_id", "")).strip()
+        if not model_id:
+            continue
+        low = model_id.lower()
+        if "image" in low or "transcribe" in low or "nano-banana" in low:
+            continue
+        label, short_label = _format_model_labels(model_id)
+        models.append({
+            "id": model_id,
+            "label": label,
+            "short_label": short_label,
+        })
+    return models
+
+
 def _format_analyzer_payload(chat_id: str, analysis: dict[str, Any], duration_sec: float) -> dict[str, Any]:
     return {
         "chat_id": chat_id,
@@ -345,6 +389,10 @@ def _format_analyzer_payload(chat_id: str, analysis: dict[str, Any], duration_se
     }
 
 
+class ChromeModeReq(BaseModel):
+    headless: bool
+
+
 @app.get("/api/config")
 def get_config():
     default_backend = os.environ.get("PROMPT_ROUTER_BACKEND", DEFAULT_PROMPT_ROUTER_BACKEND).strip().lower()
@@ -356,11 +404,25 @@ def get_config():
         "connected_tools": ["Zsh", "FileIO", "ChromeCDP", "ChromaDB"],
         "agent_thinking_timeout_seconds": AGENT_THINKING_TIMEOUT_SECONDS,
         "default_router_backend": default_backend,
+        "chrome_headless": prompt_router.get_chrome_headless(),
         "default_thinking_levels": {
             role.value: level for role, level in AGENT_THINKING_LEVEL_DEFAULTS.items()
         },
         "available_thinking_levels": ["Low", "Medium", "High", "Extra High"],
+        "default_agent_models": {
+            role.value: model_id for role, model_id in AGENT_MODEL_DEFAULTS.items()
+        },
+        "available_models": _get_available_agent_models(),
     }
+
+
+@app.post("/api/chrome/mode")
+def set_chrome_mode(req: ChromeModeReq):
+    """Switches Chrome launch mode between headless and headed for both AI Studio Web and <Chrome> tool."""
+    headless = bool(req.headless)
+    prompt_router.set_chrome_headless(headless)
+    chrome_exec.set_headless(headless)
+    return {"chrome_headless": headless}
 
 
 @app.post("/api/workspace/upload")
@@ -684,6 +746,7 @@ def deploy_swarm(req: DeploySwarmReq):
     turn_id = (req.turn_id or "").strip() or f"turn_{turn_index}_{uuid.uuid4().hex[:6]}"
     turn_label = _build_turn_label(req.prompt, turn_index)
     now_str = datetime.now().strftime("%H:%M")
+    debug_log_start_offset = get_debug_log_offset()
 
     turn_record: dict[str, Any] = {
         "turn_id": turn_id,
@@ -698,6 +761,8 @@ def deploy_swarm(req: DeploySwarmReq):
         "timestamp": now_str,
         "cost_usd": 0.0,
         "root_agent_id": "main",
+        "debug_log_start_offset": debug_log_start_offset,
+        "debug_log_end_offset": None,
     }
     existing_turns.append(turn_record)
     _save_turns_manifest(Path(local_chat_dir), existing_turns)
@@ -719,6 +784,7 @@ def deploy_swarm(req: DeploySwarmReq):
         "request_chat_title": auto_title,
         "orchestration_mode": mode,
         "thinking_levels": dict(req.thinking_levels or {}),
+        "agent_models": dict(req.agent_models or {}),
         "router_backend": router_backend,
         "turn_id": turn_id,
     }
@@ -757,6 +823,7 @@ def deploy_swarm(req: DeploySwarmReq):
                 )
 
             # Update turns.json manifest
+            debug_log_end_offset = get_debug_log_offset()
             turns_now = _load_turns_manifest(final_chat_dir)
             updated_turn = None
             for t in turns_now:
@@ -765,6 +832,7 @@ def deploy_swarm(req: DeploySwarmReq):
                     t["assistant_response"] = clean_response
                     t["assistant_summary"] = clean_summary
                     t["duration_sec"] = round(time.time() - started_at, 1)
+                    t["debug_log_end_offset"] = debug_log_end_offset
                     updated_turn = t
                     break
             if updated_turn is not None:
@@ -800,6 +868,20 @@ def deploy_swarm(req: DeploySwarmReq):
                     ui_bridge.emit("ANALYZER_REPORT", payload)
         except Exception as exc:
             log(f"[SwarmServer] Pipeline thread failed: {exc}", "error")
+            debug_log_end_offset = get_debug_log_offset()
+            try:
+                err_chat_dir = Path(chat_context_state.get("local_chat_dir", str(local_chat_dir)))
+                turns_now = _load_turns_manifest(err_chat_dir)
+                for t in turns_now:
+                    if t.get("turn_id") == turn_id:
+                        t["status"] = "failed"
+                        t["assistant_response"] = f"Error: {exc}"
+                        t["duration_sec"] = round(time.time() - started_at, 1)
+                        t["debug_log_end_offset"] = debug_log_end_offset
+                        _save_turns_manifest(err_chat_dir, turns_now)
+                        break
+            except Exception:
+                pass
             ui_bridge.emit(
                 "TURN_COMPLETED",
                 {

@@ -19,8 +19,46 @@ COLORS = {
 from runtime import LOGS_DIR
 
 _LABEL_PATTERN = re.compile(r"(?P<leading>\s*)(?P<label>\[[^\]\n]+\])(?P<message>.*)", re.DOTALL)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DEBUG_LOG_PATH = LOGS_DIR / "debug_log.log"
 _DEBUG_LOG_LOCK = threading.Lock()
+
+
+def get_debug_log_offset() -> int:
+    """Returns the current byte offset (EOF) of debug_log.log, or 0 if it does not exist."""
+    with _DEBUG_LOG_LOCK:
+        try:
+            return DEBUG_LOG_PATH.stat().st_size if DEBUG_LOG_PATH.exists() else 0
+        except OSError:
+            return 0
+
+
+def read_debug_log_chunk(
+    start_offset: int,
+    end_offset: int | None = None,
+    *,
+    strip_ansi: bool = True,
+) -> str:
+    """Reads a byte slice [start_offset, end_offset) from debug_log.log."""
+    with _DEBUG_LOG_LOCK:
+        if not DEBUG_LOG_PATH.exists():
+            return ""
+        try:
+            file_size = DEBUG_LOG_PATH.stat().st_size
+            start = max(0, min(int(start_offset), file_size))
+            end = file_size if end_offset is None else max(start, min(int(end_offset), file_size))
+            if end <= start:
+                return ""
+            with DEBUG_LOG_PATH.open("rb") as log_file:
+                log_file.seek(start)
+                raw = log_file.read(end - start)
+        except OSError:
+            return ""
+
+    text = raw.decode("utf-8", errors="replace")
+    if strip_ansi:
+        text = _ANSI_ESCAPE_RE.sub("", text)
+    return text.strip()
 
 
 def log(message: object, color: str = "info") -> None:

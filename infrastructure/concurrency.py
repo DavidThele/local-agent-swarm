@@ -276,6 +276,7 @@ def spawn_background_agent(
         "cancel_event": child_cancel_event,
         "orchestration_mode": parent_context_state.get("orchestration_mode", "full"),
         "thinking_levels": parent_context_state.get("thinking_levels") or {},
+        "agent_models": parent_context_state.get("agent_models") or {},
         "router_backend": parent_context_state.get("router_backend"),
         "turn_id": parent_context_state.get("turn_id"),
     }
@@ -283,6 +284,8 @@ def spawn_background_agent(
         child_context_state["thinking_timeout_seconds"] = parent_context_state["thinking_timeout_seconds"]
 
     def _thread_target():
+        status = "ERROR"
+        output = "Unhandled termination in agent thread."
         try:
             result_dict = run_agent(
                 agent_type=agent_type,
@@ -294,20 +297,19 @@ def spawn_background_agent(
             )
             status = result_dict.get("status", "failed").upper()
             output = result_dict.get("result", "No output returned.")
-        except Exception as e:
+        except BaseException as e:
             status = "ERROR"
-            output = f"Unhandled exception in agent thread: {str(e)}"
+            output = f"Unhandled exception in agent thread: {type(e).__name__}: {e}"
         finally:
             unregister_agent(agent_id)
             with _THREADS_LOCK:
                 _ACTIVE_AGENT_THREADS.discard(threading.current_thread())
-
-        # Notify the parent agent via its thread-safe queue
-        notification_msg = (
-            f"--- [ASYNC CHILD AGENT COMPLETED: {agent_id} ({agent_type.label}) | STATUS: {status}] ---\n"
-            f"{output}\n"
-        )
-        parent_queue.put((agent_id, notification_msg))
+            # Always notify parent so <WaitForAgents> can never deadlock on child failure
+            notification_msg = (
+                f"--- [ASYNC CHILD AGENT COMPLETED: {agent_id} ({agent_type.label}) | STATUS: {status}] ---\n"
+                f"{output}\n"
+            )
+            parent_queue.put((agent_id, notification_msg))
 
     # Register child as active before starting thread
     thread = threading.Thread(target=_thread_target, name=agent_id, daemon=True)

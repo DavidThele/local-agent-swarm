@@ -103,6 +103,14 @@ def shutdown(timeout: float = SHUTDOWN_TIMEOUT_SECONDS) -> None:
     _default_router.shutdown(timeout=timeout)
 
 
+def get_chrome_headless() -> bool:
+    return _default_router.web_router.get_headless()
+
+
+def set_chrome_headless(headless: bool) -> bool:
+    return _default_router.web_router.set_headless(headless)
+
+
 def close_session(
     chat_history=None,
     chat_id: str | None = None,

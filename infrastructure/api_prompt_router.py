@@ -1,5 +1,5 @@
 import os
-import sys
+import random
 import threading
 import time
 
@@ -11,7 +11,11 @@ from infrastructure.models import (  # noqa: F401 - re-exported for callers impo
     GEMINI_3_1_FLASH_LITE,
     get_resolved_pricing,
 )
-from runtime import API_RATE_LIMIT_RETRY_DELAYS, VERTEX_AI_LOCATION
+from runtime import (
+    API_RATE_LIMIT_JITTER_RATIO,
+    API_RATE_LIMIT_RETRY_DELAYS,
+    VERTEX_AI_LOCATION,
+)
 
 # Resolve active pricing table at import time
 pricing = get_resolved_pricing()
@@ -19,6 +23,30 @@ pricing = get_resolved_pricing()
 project = os.environ.get("GOOGLE_CLOUD_PROJECT")
 
 client = genai.Client(vertexai=True, project=project, location=VERTEX_AI_LOCATION)
+
+
+class RateLimitExhaustedError(RuntimeError):
+    """Raised when API retries for 429 RESOURCE_EXHAUSTED are exhausted."""
+
+    def __init__(self, message: str, *, is_quota_exhausted: bool = False):
+        super().__init__(message)
+        self.is_quota_exhausted = is_quota_exhausted
+
+
+def _is_hard_quota_error(error_text: str) -> bool:
+    low = (error_text or "").lower()
+    hard_markers = (
+        "billing",
+        "credit",
+        "insufficient",
+        "spending cap",
+        "budget",
+        "free_tier",
+        "daily limit",
+        "per_day",
+        "perday",
+    )
+    return any(m in low for m in hard_markers)
 
 
 class ApiPromptRouter:
@@ -96,16 +124,21 @@ class ApiPromptRouter:
                 )
                 break
             except APIError as e:
-                if getattr(e, "code", None) == 429 or "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                err_text = str(e)
+                if getattr(e, "code", None) == 429 or "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                    detail = err_text.splitlines()[0][:240]
+                    jitter = random.uniform(0.0, API_RATE_LIMIT_JITTER_RATIO)
+                    sleep_sec = round(delay * (1.0 + jitter), 2)
                     log(
-                        f"[Router] 429 RESOURCE_EXHAUSTED encountered on attempt {attempt}/3. Sleeping for {delay}s...",
+                        f"[Router] 429 RESOURCE_EXHAUSTED on attempt {attempt}/{len(delays)} ({detail}). "
+                        f"Sleeping for {sleep_sec:.1f}s (base {delay}s + {jitter * 100:.0f}% jitter)...",
                         "warning",
                     )
                     if cancel_event:
-                        if cancel_event.wait(delay):
+                        if cancel_event.wait(sleep_sec):
                             raise InterruptedError("Prompt cancelled during retry backoff.")
                     else:
-                        time.sleep(delay)
+                        time.sleep(sleep_sec)
                 else:
                     raise
         else:
@@ -119,9 +152,16 @@ class ApiPromptRouter:
                     config=config,
                 )
             except APIError as e:
-                if getattr(e, "code", None) == 429 or "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    log("[Router] Exceeded retry attempts (10s, 20s, 30s). Quitting execution.", "error")
-                    sys.exit(1)
+                err_text = str(e)
+                if getattr(e, "code", None) == 429 or "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                    delays_str = ", ".join(f"{d}s" for d in delays)
+                    detail = err_text.splitlines()[0][:240]
+                    msg = f"Exceeded retry attempts ({delays_str}) due to 429 RESOURCE_EXHAUSTED: {detail}"
+                    log(f"[Router] {msg}", "error")
+                    raise RateLimitExhaustedError(
+                        msg,
+                        is_quota_exhausted=_is_hard_quota_error(err_text),
+                    ) from e
                 raise
 
         usage = response.usage_metadata

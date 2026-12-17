@@ -4,7 +4,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from infrastructure.logging import log
+from infrastructure.logging import get_debug_log_offset, log, read_debug_log_chunk
 from infrastructure.parser import parse_llm_output
 from infrastructure.prompt_router import send_prompt
 from pipelines.performance_analyzer import snapshot_prompt_history
@@ -447,12 +447,88 @@ def _run_subagent(subagent_name: str, prompt_text: str) -> dict:
         }
 
 
+def _load_debug_log_chunks(chat_dir: Path, fallback_end_offset: int) -> list[dict]:
+    """
+    Loads one debug_log.log slice per user prompt turn recorded in chat_dir/turns.json.
+    If the user sent two prompts in the session, returns two distinct log chunks.
+    """
+    turns_file = chat_dir / "turns.json"
+    if not turns_file.exists():
+        return []
+    try:
+        turns = json.loads(turns_file.read_text(encoding="utf-8"))
+        if not isinstance(turns, list):
+            return []
+    except Exception:
+        return []
+
+    chunks: list[dict] = []
+    for idx, turn in enumerate(turns):
+        if not isinstance(turn, dict):
+            continue
+        start_off = turn.get("debug_log_start_offset")
+        if start_off is None:
+            continue
+
+        end_off = turn.get("debug_log_end_offset")
+        if end_off is None:
+            # If the turn never recorded an end offset, stop at the next turn's start or analyzer start
+            next_start = None
+            for later in turns[idx + 1 :]:
+                if isinstance(later, dict) and later.get("debug_log_start_offset") is not None:
+                    next_start = later["debug_log_start_offset"]
+                    break
+            end_off = next_start if next_start is not None else fallback_end_offset
+
+        content = read_debug_log_chunk(int(start_off), int(end_off), strip_ansi=True)
+        chunks.append({
+            "turn_index": turn.get("turn_index", idx + 1),
+            "turn_id": turn.get("turn_id", f"turn_{idx + 1}"),
+            "label": turn.get("label", f"Turn {idx + 1}"),
+            "user_prompt": turn.get("user_prompt", ""),
+            "start_offset": int(start_off),
+            "end_offset": int(end_off),
+            "content": content,
+        })
+    return chunks
+
+
+def _format_debug_logs_xml(chunks: list[dict], max_chars_per_chunk: int = 50000) -> str:
+    """Formats captured per-prompt debug_log.log chunks into XML for analyzer subagents & orchestrator."""
+    non_empty = [c for c in chunks if c.get("content")]
+    if not non_empty:
+        return ""
+
+    blocks: list[str] = []
+    for c in non_empty:
+        body = str(c["content"])
+        if len(body) > max_chars_per_chunk:
+            head_len = max_chars_per_chunk // 2
+            tail_len = max_chars_per_chunk - head_len
+            omitted = len(body) - max_chars_per_chunk
+            body = (
+                f"{body[:head_len]}\n"
+                f"... [truncated {omitted:,} chars of debug_log.log] ...\n"
+                f"{body[-tail_len:]}"
+            )
+        prompt_attr = _clip(c.get("user_prompt", ""), 140).replace('"', "'")
+        label_attr = _clip(c.get("label", ""), 60).replace('"', "'")
+        blocks.append(
+            f'<DebugLogChunk turn="{c["turn_index"]}" label="{label_attr}" prompt="{prompt_attr}">\n'
+            f"{body}\n"
+            f"</DebugLogChunk>"
+        )
+
+    return f'<DebugLogs chunks="{len(blocks)}">\n' + "\n\n".join(blocks) + "\n</DebugLogs>"
+
+
 def _build_subagent_prompts(
     *,
     session_header: str,
     base_digest: str,
     token_digest: str,
     correctness_digest: str,
+    debug_logs_xml: str,
     current_agents_md: str,
     role_prompts_xml: str,
     existing_skills: list[str],
@@ -464,6 +540,7 @@ def _build_subagent_prompts(
         if cleaned_feedback
         else ""
     )
+    debug_logs_block = f"{debug_logs_xml}\n\n" if debug_logs_xml else ""
 
     prompts: dict[str, str] = {}
     for name in ANALYZER_SUBAGENTS:
@@ -473,12 +550,14 @@ def _build_subagent_prompts(
                 f"<CurrentAgentsMd chars=\"{len(current_agents_md)}\">\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
                 f"<CurrentRolePrompts>\n{role_prompts_xml}\n</CurrentRolePrompts>\n\n"
                 f"<SessionDigest>\n{token_digest}\n</SessionDigest>\n\n"
+                f"{debug_logs_block}"
                 f"{feedback_xml}"
             )
         elif name == "correctness_optimizer":
             body = (
                 f"<CurrentAgentsMd>\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
                 f"<SessionDigest>\n{correctness_digest}\n</SessionDigest>\n\n"
+                f"{debug_logs_block}"
                 f"{feedback_xml}"
             )
         elif name == "bloat_pruner":
@@ -493,6 +572,7 @@ def _build_subagent_prompts(
                 f"<CurrentAgentsMd>\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
                 f"<ExistingSkills>{skills_str}</ExistingSkills>\n\n"
                 f"<SessionDigest>\n{base_digest}\n</SessionDigest>\n\n"
+                f"{debug_logs_block}"
                 f"{feedback_xml}"
             )
         else:
@@ -500,6 +580,7 @@ def _build_subagent_prompts(
                 f"<CurrentAgentsMd>\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
                 f"<CurrentRolePrompts>\n{role_prompts_xml}\n</CurrentRolePrompts>\n\n"
                 f"<SessionDigest>\n{base_digest}\n</SessionDigest>\n\n"
+                f"{debug_logs_block}"
                 f"{feedback_xml}"
             )
 
@@ -528,6 +609,9 @@ def _format_subagent_feedback_xml(subagent_reports: dict[str, dict]) -> str:
 
 
 def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
+    # Capture EOF before SwarmAnalyzer writes its own diagnostic lines
+    analyzer_start_offset = get_debug_log_offset()
+
     candidate_path = Path(chat_id_or_path).expanduser()
     if candidate_path.exists() and candidate_path.is_dir():
         chat_dir = candidate_path
@@ -539,6 +623,19 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
     if not traces:
         log("[SwarmAnalyzer] No agent traces found in session directory. Skipping.", "warning")
         return {"status": "skipped", "reason": "no_artifacts"}
+
+    debug_log_chunks = _load_debug_log_chunks(chat_dir, fallback_end_offset=analyzer_start_offset)
+    debug_logs_xml = _format_debug_logs_xml(debug_log_chunks)
+    if debug_logs_xml:
+        log(
+            f"[SwarmAnalyzer] Captured {len([c for c in debug_log_chunks if c.get('content')])} "
+            f"debug_log.log chunk(s) ({len(debug_logs_xml):,} chars).",
+            "info",
+        )
+        try:
+            (chat_dir / "debug_log_chunks.txt").write_text(debug_logs_xml, encoding="utf-8")
+        except OSError:
+            pass
 
     session_header = _build_session_header(chat_dir, traces)
     base_digest = _format_session_digest(chat_dir, traces)
@@ -569,6 +666,7 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         base_digest=base_digest,
         token_digest=token_digest,
         correctness_digest=correctness_digest,
+        debug_logs_xml=debug_logs_xml,
         current_agents_md=current_agents_md,
         role_prompts_xml=role_prompts_xml,
         existing_skills=existing_skills,
@@ -614,6 +712,7 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
 
     orchestrator_sys_prompt = load_optimizer_prompt()
     subagent_feedback_xml = _format_subagent_feedback_xml(subagent_reports)
+    debug_logs_block = f"{debug_logs_xml}\n\n" if debug_logs_xml else ""
 
     full_prompt = (
         f"{orchestrator_sys_prompt}\n\n"
@@ -621,6 +720,7 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         f"<CurrentAgentsMd chars=\"{len(current_agents_md)}\">\n{current_agents_md}\n</CurrentAgentsMd>\n\n"
         f"<CurrentRolePrompts>\n{role_prompts_xml}\n</CurrentRolePrompts>\n\n"
         f"<ExistingSkills>{', '.join(existing_skills) if existing_skills else 'None'}</ExistingSkills>\n\n"
+        f"{debug_logs_block}"
         f"<SubagentFeedback>\n{subagent_feedback_xml}\n</SubagentFeedback>\n\n"
         f"{feedback_block}"
         "Evaluate every subagent proposal above using the token-cost vs. efficiency/correctness balance, "

@@ -29,6 +29,40 @@ export const AVAILABLE_THINKING_LEVELS: ThinkingLevel[] = [
   'Extra High',
 ];
 
+export interface ModelOption {
+  id: string;
+  label: string;
+  short_label: string;
+}
+
+export interface AgentModelsConfig {
+  quick_chat: string;
+  main_orchestrator: string;
+  sub_orchestrator: string;
+  worker: string;
+}
+
+export const DEFAULT_AGENT_MODELS: AgentModelsConfig = {
+  quick_chat: 'gemini-4-hydrogen',
+  main_orchestrator: 'gemini-4-hydrogen',
+  sub_orchestrator: 'gemini-4-hydrogen',
+  worker: 'gemini-4-hydrogen',
+};
+
+export const DEFAULT_AVAILABLE_MODELS: ModelOption[] = [
+  { id: 'gemini-4-argon', label: 'Gemini 4 Argon', short_label: 'Argon' },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', short_label: 'Carbon' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short_label: 'Hydrogen' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', short_label: '3.8 Flash' },
+  { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash', short_label: '3.7 Flash' },
+  { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', short_label: '3.6 Flash' },
+  { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', short_label: '3.5 Flash' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', short_label: '3.5 Lite' },
+  { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', short_label: '3.1 Pro' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', short_label: '3.1 Lite' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash', short_label: '3 Flash' },
+];
+
 export type AgentStatus =
   | 'booting'
   | 'executing'
@@ -44,6 +78,7 @@ export interface AgentNodeData extends Record<string, unknown> {
   turn_id?: string;
   type: AgentType;
   role_key?: string;
+  model?: string;
   thinking_level?: string;
   status: AgentStatus;
   current_iteration: number;

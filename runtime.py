@@ -101,11 +101,19 @@ DEFAULT_WEB_USER_INDEX = 0
 VERTEX_AI_LOCATION = "global"
 
 # Retry backoff delays (seconds) when the API prompt router hits 429 RESOURCE_EXHAUSTED
-API_RATE_LIMIT_RETRY_DELAYS = (10, 20, 30)
+API_RATE_LIMIT_RETRY_DELAYS = (15, 30, 45, 60)
+
+# Maximum random additive jitter ratio applied to each 429 retry delay (0.25 = up to +25%)
+API_RATE_LIMIT_JITTER_RATIO = 0.25
 
 # Chrome application paths and CDP defaults for the AI Studio web prompt router
 CHROME_APP_PATH = "/Applications/Google Chrome.app"
 CHROME_BINARY = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME_HEADLESS_DEFAULT = os.environ.get("CHROME_HEADLESS", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 AISTUDIO_CHROME_PROFILE = os.environ.get(
     "AISTUDIO_CHROME_PROFILE", str(Path.home() / ".agent-browser-profile")
 )

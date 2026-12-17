@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Eye,
+  EyeOff,
   FolderOpen,
   History,
   MessageSquare,
@@ -14,12 +16,16 @@ import {
 } from 'lucide-react';
 import {
   AgentIterationEvent,
+  AgentModelsConfig,
   AgentNodeData,
   AnalyzerReport,
   ChatTurn,
   CommandEvent,
+  DEFAULT_AGENT_MODELS,
+  DEFAULT_AVAILABLE_MODELS,
   DEFAULT_THINKING_LEVELS,
   HITLBlocker,
+  ModelOption,
   OrchestrationMode,
   RouterBackend,
   SessionSummary,
@@ -35,11 +41,13 @@ import { PostRunAnalyticsModal } from './components/PostRunAnalyticsModal';
 import { DevTestControls } from './components/DevTestControls';
 
 type ViewMode = 'chat' | 'nodes';
+const VIEW_TABS: ViewMode[] = ['chat', 'nodes'];
 
 declare global {
   interface Window {
     __onNativeDragState?: (active: boolean) => void;
     __onNativeFileDrop?: (paths: string[]) => void;
+    __switchViewTab?: (direction: 'left' | 'right') => void;
   }
 }
 
@@ -78,9 +86,13 @@ export const App: React.FC = () => {
   const [attachments, setAttachments] = useState<string[]>([]);
   const [orchestrationMode, setOrchestrationMode] = useState<OrchestrationMode>('quick');
   const [routerBackend, setRouterBackend] = useState<RouterBackend>('web');
+  const [chromeHeadless, setChromeHeadless] = useState<boolean>(false);
+  const [isTogglingChromeMode, setIsTogglingChromeMode] = useState<boolean>(false);
   const [thinkingLevels, setThinkingLevels] = useState<ThinkingLevelsConfig>(
     DEFAULT_THINKING_LEVELS
   );
+  const [agentModels, setAgentModels] = useState<AgentModelsConfig>(DEFAULT_AGENT_MODELS);
+  const [availableModels, setAvailableModels] = useState<ModelOption[]>(DEFAULT_AVAILABLE_MODELS);
 
   // Workspace Editing State
   const [isEditingWorkspace, setIsEditingWorkspace] = useState(false);
@@ -221,11 +233,23 @@ export const App: React.FC = () => {
         if (cfg.default_router_backend === 'api' || cfg.default_router_backend === 'web') {
           setRouterBackend(cfg.default_router_backend);
         }
+        if (typeof cfg.chrome_headless === 'boolean') {
+          setChromeHeadless(cfg.chrome_headless);
+        }
         if (cfg.default_thinking_levels) {
           setThinkingLevels((prev) => ({
             ...prev,
             ...cfg.default_thinking_levels,
           }));
+        }
+        if (cfg.default_agent_models) {
+          setAgentModels((prev) => ({
+            ...prev,
+            ...cfg.default_agent_models,
+          }));
+        }
+        if (Array.isArray(cfg.available_models) && cfg.available_models.length > 0) {
+          setAvailableModels(cfg.available_models);
         }
       })
       .catch(console.error);
@@ -234,7 +258,7 @@ export const App: React.FC = () => {
     return () => unsubscribe();
   }, [applySwarmEvent]);
 
-  // Native macOS WKWebView drag-and-drop bridge hooks
+  // Native macOS WKWebView drag-and-drop & tab-switch bridge hooks
   useEffect(() => {
     window.__onNativeDragState = (active: boolean) => {
       setIsDraggingFiles(active);
@@ -243,9 +267,20 @@ export const App: React.FC = () => {
       setIsDraggingFiles(false);
       addAttachments(paths);
     };
+    window.__switchViewTab = (direction: 'left' | 'right') => {
+      setViewMode((current) => {
+        const idx = VIEW_TABS.indexOf(current);
+        const nextIdx =
+          direction === 'left'
+            ? Math.max(0, idx - 1)
+            : Math.min(VIEW_TABS.length - 1, idx + 1);
+        return VIEW_TABS[nextIdx];
+      });
+    };
     return () => {
       delete window.__onNativeDragState;
       delete window.__onNativeFileDrop;
+      delete window.__switchViewTab;
     };
   }, [addAttachments]);
 
@@ -316,17 +351,24 @@ export const App: React.FC = () => {
     swarmBridge.fetchSessions().then(setSessions).catch(console.error);
   }, []);
 
-  // Keyboard shortcuts: Cmd+N (New Chat), Cmd+B (Sidebar), Cmd+Shift+V (Toggle View)
+  // Keyboard shortcuts: Cmd+Q (Left Tab), Cmd+W (Right Tab), Cmd+N (New Chat), Cmd+B (Sidebar), Cmd+Shift+V (Toggle View)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
-      if (e.key.toLowerCase() === 'n' && !e.shiftKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'q' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        window.__switchViewTab?.('left');
+      } else if (key === 'w' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        window.__switchViewTab?.('right');
+      } else if (key === 'n' && !e.shiftKey) {
         e.preventDefault();
         handleCreateNewSession();
-      } else if (e.key.toLowerCase() === 'b' && !e.shiftKey) {
+      } else if (key === 'b' && !e.shiftKey) {
         e.preventDefault();
         setIsSidebarOpen((v) => !v);
-      } else if (e.key.toLowerCase() === 'v' && e.shiftKey) {
+      } else if (key === 'v' && e.shiftKey) {
         e.preventDefault();
         setViewMode((v) => (v === 'chat' ? 'nodes' : 'chat'));
       }
@@ -353,6 +395,7 @@ export const App: React.FC = () => {
         orchestration_mode: orchestrationMode,
         router_backend: routerBackend,
         thinking_levels: thinkingLevels,
+        agent_models: agentModels,
       })
       .then(() => swarmBridge.fetchSessions().then(setSessions).catch(() => {}))
       .catch(console.error);
@@ -634,6 +677,42 @@ export const App: React.FC = () => {
             </span>
           )}
 
+          <button
+            type="button"
+            disabled={isTogglingChromeMode}
+            onClick={async () => {
+              const next = !chromeHeadless;
+              setIsTogglingChromeMode(true);
+              setChromeHeadless(next);
+              try {
+                const res = await swarmBridge.setChromeHeadless(next);
+                setChromeHeadless(Boolean(res.chrome_headless));
+              } catch (err) {
+                console.error('Failed to switch Chrome mode:', err);
+                setChromeHeadless(!next);
+              } finally {
+                setIsTogglingChromeMode(false);
+              }
+            }}
+            title={
+              chromeHeadless
+                ? 'Chrome is Headless (invisible). Click to switch to Headed mode.'
+                : 'Chrome is Headed (visible window). Click to switch to Headless mode.'
+            }
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+              chromeHeadless
+                ? 'border-zinc-700 bg-zinc-800/90 text-zinc-100 hover:bg-zinc-800'
+                : 'border-zinc-800/80 bg-[#141418] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+            }`}
+          >
+            {chromeHeadless ? (
+              <EyeOff className="h-3.5 w-3.5 text-zinc-300" />
+            ) : (
+              <Eye className="h-3.5 w-3.5 text-zinc-400" />
+            )}
+            <span className="hidden sm:inline">{chromeHeadless ? 'Headless' : 'Headed'}</span>
+          </button>
+
           {currentSession.chat_id && (
             <button
               type="button"
@@ -757,7 +836,7 @@ export const App: React.FC = () => {
               onOpenFeedback={openFeedbackDrawer}
             />
           ) : (
-            <div className="flex-1 overflow-hidden">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <SwarmCanvas
                 turns={turns}
                 activeTurnId={activeNodeTurnId}
@@ -793,6 +872,9 @@ export const App: React.FC = () => {
               onRouterBackendChange={setRouterBackend}
               thinkingLevels={thinkingLevels}
               onThinkingLevelsChange={setThinkingLevels}
+              agentModels={agentModels}
+              onAgentModelsChange={setAgentModels}
+              availableModels={availableModels}
               workspaceRoot={currentSession.workspace_root}
               isRunning={isRunning}
               onSubmit={handleSubmitPrompt}

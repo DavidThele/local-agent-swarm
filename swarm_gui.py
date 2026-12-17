@@ -19,6 +19,7 @@ from AppKit import (
     NSCompositingOperationSourceOver,
     NSEvent,
     NSEventModifierFlagCommand,
+    NSEventModifierFlagDeviceIndependentFlagsMask,
     NSEventModifierFlagShift,
     NSEventTypeApplicationDefined,
     NSGraphicsContext,
@@ -366,6 +367,27 @@ class DropEnabledWebView(WebKit.WKWebView):
             return True
         return objc.super(DropEnabledWebView, self).performDragOperation_(sender)
 
+    def performKeyEquivalent_(self, event):
+        try:
+            mods = event.modifierFlags() & NSEventModifierFlagDeviceIndependentFlagsMask
+            if mods == NSEventModifierFlagCommand:
+                key = (event.charactersIgnoringModifiers() or "").lower()
+                if key == "q":
+                    self.evaluateJavaScript_completionHandler_(
+                        "window.__switchViewTab && window.__switchViewTab('left');",
+                        None,
+                    )
+                    return True
+                if key == "w":
+                    self.evaluateJavaScript_completionHandler_(
+                        "window.__switchViewTab && window.__switchViewTab('right');",
+                        None,
+                    )
+                    return True
+        except Exception as exc:
+            log(f"[SwarmGUI] Key equivalent error: {exc}", "debug")
+        return objc.super(DropEnabledWebView, self).performKeyEquivalent_(event)
+
 
 def start_backend_server() -> tuple[uvicorn.Server, threading.Thread]:
     config = uvicorn.Config(
@@ -395,13 +417,13 @@ def build_main_menu():
     """Creates a standard macOS menu bar with App, Edit, and Window menus so Cmd+V/C/X/A/Z work in WKWebView."""
     main_menu = NSMenu.alloc().init()
 
-    # App menu
+    # App menu (Cmd+Q unbound so it switches to the left tab instead of quitting)
     app_menu_item = NSMenuItem.alloc().init()
     main_menu.addItem_(app_menu_item)
     app_menu = NSMenu.alloc().init()
     app_menu.addItemWithTitle_action_keyEquivalent_("Hide Local Agent Swarm", "hide:", "h")
     app_menu.addItem_(NSMenuItem.separatorItem())
-    app_menu.addItemWithTitle_action_keyEquivalent_("Quit Local Agent Swarm", "terminate:", "q")
+    app_menu.addItemWithTitle_action_keyEquivalent_("Quit Local Agent Swarm", "terminate:", "")
     app_menu_item.setSubmenu_(app_menu)
 
     # Edit menu (required by macOS AppKit for Cmd+C/V/X/A/Z key equivalents in WKWebView)
@@ -418,12 +440,12 @@ def build_main_menu():
     edit_menu.addItemWithTitle_action_keyEquivalent_("Select All", "selectAll:", "a")
     edit_menu_item.setSubmenu_(edit_menu)
 
-    # Window menu
+    # Window menu (Cmd+W unbound so it switches to the right tab instead of closing)
     window_menu_item = NSMenuItem.alloc().init()
     main_menu.addItem_(window_menu_item)
     window_menu = NSMenu.alloc().initWithTitle_("Window")
     window_menu.addItemWithTitle_action_keyEquivalent_("Minimize", "performMiniaturize:", "m")
-    window_menu.addItemWithTitle_action_keyEquivalent_("Close", "performClose:", "w")
+    window_menu.addItemWithTitle_action_keyEquivalent_("Close", "performClose:", "")
     window_menu_item.setSubmenu_(window_menu)
 
     return main_menu

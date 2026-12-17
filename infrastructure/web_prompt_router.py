@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 import os
+import random
 import re
 import subprocess
 import sys
@@ -28,10 +29,17 @@ from runtime import (
     AISTUDIO_CDP_PORT as DEFAULT_CDP_PORT,
     AISTUDIO_CHROME_PROFILE as DEFAULT_PROFILE_DIR,
     AISTUDIO_CLOSE_DELAY_SECONDS as DEFAULT_CLOSE_DELAY_SECONDS,
+    API_RATE_LIMIT_JITTER_RATIO,
+    API_RATE_LIMIT_RETRY_DELAYS,
     CHROME_APP_PATH,
     CHROME_BINARY,
+    CHROME_HEADLESS_DEFAULT,
     WEB_ROUTER_RESPONSE_TIMEOUT_SECONDS,
 )
+
+
+class WebPromptError(RuntimeError):
+    """Raised when Google AI Studio reports an error instead of a model response."""
 
 # Sets textarea value directly via the native setter and fires Angular input/change
 # events without waiting on requestAnimationFrame (which Chrome pauses in background tabs).
@@ -159,6 +167,105 @@ EXTRACT_MODEL_TURN_JS = """
 }
 """
 
+# Detects AI Studio turn-level or toast/snackbar errors (e.g., "Permission denied...",
+# "An internal error has occurred", quota/rate-limit banners) without false-positiving
+# on user prompt text.
+DETECT_AISTUDIO_ERROR_JS = """
+(prevTurnCount) => {
+    const ERROR_SELECTORS = [
+        '.model-error',
+        '.error-message',
+        '.turn-error',
+        'ms-error-chunk',
+        '[class*="error-text"]',
+        '[class*="error-message"]',
+        'mat-error',
+    ];
+    const ERROR_ICON_NAMES = new Set(['error', 'error_outline', 'report', 'warning']);
+    const KNOWN_ERROR_PATTERNS = [
+        /permission denied\\.?\\s*please check your account/i,
+        /an internal error has occurred/i,
+        /failed to generate content/i,
+        /resource has been exhausted/i,
+        /quota exceeded/i,
+        /rate limit/i,
+        /model is overloaded/i,
+        /service unavailable/i,
+        /something went wrong/i,
+        /blocked by safety/i,
+        /content not permitted/i,
+    ];
+
+    const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+            return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    };
+
+    const isInsideUserTurn = (el) => {
+        if (!el || !el.closest) return false;
+        return Boolean(el.closest('[data-turn-role="User"]'));
+    };
+
+    // 1. Check newly added non-User chat turns
+    const allTurns = Array.from(document.querySelectorAll('ms-chat-turn'));
+    const startIdx = Math.max(0, Number(prevTurnCount) || 0);
+    const recentTurns = allTurns.slice(startIdx);
+
+    for (let i = recentTurns.length - 1; i >= 0; i--) {
+        const turn = recentTurns[i];
+        if (turn.querySelector('[data-turn-role="User"]')) continue;
+
+        // 1a. Explicit error containers inside the turn
+        for (const sel of ERROR_SELECTORS) {
+            const errEl = turn.querySelector(sel);
+            if (errEl && isVisible(errEl) && !isInsideUserTurn(errEl)) {
+                const txt = (errEl.innerText || errEl.textContent || '').trim();
+                if (txt) return txt;
+            }
+        }
+
+        // 1b. Material error icon (e.g., red (!) icon next to "Permission denied...")
+        const icons = turn.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons');
+        for (const icon of icons) {
+            if (!isVisible(icon) || isInsideUserTurn(icon)) continue;
+            const iconName = (icon.textContent || '').trim().toLowerCase();
+            if (ERROR_ICON_NAMES.has(iconName)) {
+                const container = icon.parentElement || turn;
+                const clone = container.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons, button').forEach((n) => n.remove());
+                const msg = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (msg) return msg;
+            }
+        }
+
+        // 1c. Known AI Studio error text inside a short non-User turn
+        const turnText = (turn.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (turnText && turnText.length < 400) {
+            for (const pat of KNOWN_ERROR_PATTERNS) {
+                if (pat.test(turnText)) return turnText;
+            }
+        }
+    }
+
+    // 2. Check global snackbars / alert overlays
+    const alerts = document.querySelectorAll('mat-snack-bar-container, .cdk-overlay-container [role="alert"]');
+    for (const alertEl of alerts) {
+        if (!isVisible(alertEl)) continue;
+        const txt = (alertEl.innerText || alertEl.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (txt && KNOWN_ERROR_PATTERNS.some((pat) => pat.test(txt))) {
+            return txt;
+        }
+    }
+
+    return null;
+}
+"""
+
 THINKING_LEVEL_ALIASES = {
     "low": "Low",
     "medium": "Medium",
@@ -219,10 +326,13 @@ class WebPromptRouter:
         profile_dir: str = DEFAULT_PROFILE_DIR,
         cdp_port: int = DEFAULT_CDP_PORT,
         response_timeout_seconds: float = WEB_ROUTER_RESPONSE_TIMEOUT_SECONDS,
+        headless: bool = CHROME_HEADLESS_DEFAULT,
     ):
         self.profile_dir = os.path.expanduser(profile_dir)
         self.cdp_port = cdp_port
         self.response_timeout_seconds = response_timeout_seconds
+        self.headless = bool(headless)
+        self._running_headless: bool | None = None
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
@@ -238,6 +348,55 @@ class WebPromptRouter:
         # Maps id(chat_history) -> _ChatSession, and chat_id -> _ChatSession
         self._sessions_by_history_id: dict[int, _ChatSession] = {}
         self._sessions_by_chat_id: dict[str, _ChatSession] = {}
+
+    def get_headless(self) -> bool:
+        return self.headless
+
+    async def _close_browser_for_mode_switch_async(self) -> None:
+        self._sessions_by_history_id.clear()
+        self._sessions_by_chat_id.clear()
+
+        if self._browser is not None and self._browser.is_connected():
+            try:
+                cdp = await self._browser.new_browser_cdp_session()
+                try:
+                    await cdp.send("Browser.close")
+                finally:
+                    await cdp.detach()
+            except Exception as exc:
+                log(f"[WebRouter] CDP Browser.close warning: {exc}", "debug")
+
+        await self._shutdown_async()
+        self._running_headless = None
+
+        # Wait briefly for Chrome to release the CDP port and profile lock
+        for _ in range(20):
+            if not self._is_cdp_listening():
+                break
+            await asyncio.sleep(0.15)
+
+    def set_headless(self, headless: bool) -> bool:
+        new_val = bool(headless)
+        if new_val == self.headless:
+            return self.headless
+
+        self.headless = new_val
+        mode_label = "headless" if new_val else "headed"
+        log(f"[WebRouter] Chrome launch mode set to {mode_label}.", "info")
+
+        if self._running_headless is not None and self._running_headless != new_val:
+            if self._loop is not None and self._loop.is_running():
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self._close_browser_for_mode_switch_async(), self._loop
+                    )
+                    fut.result(timeout=6.0)
+                except Exception as exc:
+                    log(f"[WebRouter] Mode switch restart warning: {exc}", "debug")
+            else:
+                self._running_headless = None
+
+        return self.headless
 
     def _ensure_event_loop(self) -> asyncio.AbstractEventLoop:
         with self._loop_init_lock:
@@ -280,8 +439,9 @@ class WebPromptRouter:
         if self._is_cdp_listening():
             return
 
+        mode_label = "headless" if self.headless else "headed"
         log(
-            f"[WebRouter] Launching headed Chrome in background on port {self.cdp_port} "
+            f"[WebRouter] Launching {mode_label} Chrome in background on port {self.cdp_port} "
             f"with profile {self.profile_dir}...",
             "info",
         )
@@ -294,9 +454,12 @@ class WebPromptRouter:
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
-            "about:blank",
         ]
-        if sys.platform == "darwin" and os.path.exists(CHROME_APP_PATH):
+        if self.headless:
+            chrome_args.extend(["--headless=new", "--disable-gpu"])
+        chrome_args.append("about:blank")
+
+        if not self.headless and sys.platform == "darwin" and os.path.exists(CHROME_APP_PATH):
             # -g launches in the background without stealing focus; -n starts a separate instance
             cmd = ["open", "-g", "-n", "-a", CHROME_APP_PATH, "--args", *chrome_args]
         else:
@@ -307,7 +470,8 @@ class WebPromptRouter:
         for _ in range(40):
             if self._is_cdp_listening():
                 time.sleep(0.5)
-                log("[WebRouter] Chrome CDP endpoint is ready.", "success")
+                self._running_headless = self.headless
+                log(f"[WebRouter] Chrome CDP endpoint is ready ({mode_label}).", "success")
                 return
             time.sleep(0.5)
 
@@ -552,16 +716,40 @@ class WebPromptRouter:
 
     async def _is_generating(self, page: Page) -> bool:
         try:
-            label_loc = page.locator(SEL_RUN_BUTTON_LABEL).first
-            if await label_loc.count() > 0:
-                label_text = (await label_loc.inner_text()).strip().lower()
-                if "stop" in label_text:
-                    return True
-            run_btn = page.locator(SEL_RUN_BUTTON).first
-            if await run_btn.count() > 0:
-                aria_label = (await run_btn.get_attribute("aria-label") or "").lower()
-                if "stop" in aria_label:
-                    return True
+            is_gen = await page.evaluate(
+                """() => {
+                    const runBtn = document.querySelector('ms-run-button button');
+                    if (runBtn) {
+                        const text = (runBtn.innerText || '').trim().toLowerCase();
+                        const aria = (runBtn.getAttribute('aria-label') || '').trim().toLowerCase();
+                        const cls = (runBtn.className || '').toLowerCase();
+                        if (
+                            text.includes('stop') ||
+                            text.includes('cancel') ||
+                            aria.includes('stop') ||
+                            aria.includes('cancel') ||
+                            cls.includes('stoppable') ||
+                            cls.includes('running')
+                        ) {
+                            return true;
+                        }
+                        const icons = runBtn.querySelectorAll('mat-icon, .material-symbols-outlined, .material-icons');
+                        for (const ic of icons) {
+                            const name = (ic.textContent || '').trim().toLowerCase();
+                            if (name === 'stop' || name === 'stop_circle') return true;
+                        }
+                        if (runBtn.querySelector('.stoppable-spinner, mat-progress-spinner, svg rect')) {
+                            return true;
+                        }
+                    }
+                    if (document.querySelector('ms-chat-turn mat-progress-spinner, ms-chat-turn .thinking-spinner')) {
+                        return true;
+                    }
+                    return false;
+                }"""
+            )
+            if is_gen:
+                return True
         except Exception:
             pass
         return False
@@ -577,6 +765,15 @@ class WebPromptRouter:
         except Exception:
             pass
         return 0
+
+    async def _detect_page_error(self, page: Page, prev_all_turns_count: int) -> str | None:
+        try:
+            err = await page.evaluate(DETECT_AISTUDIO_ERROR_JS, prev_all_turns_count)
+            if isinstance(err, str) and err.strip():
+                return err.strip()
+        except Exception:
+            pass
+        return None
 
     async def _send_prompt_async(
         self,
@@ -604,6 +801,8 @@ class WebPromptRouter:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Prompt cancelled before sending.")
 
+            all_turns_loc = page.locator("ms-chat-turn")
+            prev_all_turns_count = await all_turns_loc.count()
             model_turns_loc = page.locator(SEL_MODEL_TURNS)
             prev_model_count = await model_turns_loc.count()
 
@@ -630,15 +829,35 @@ class WebPromptRouter:
 
             deadline = time.monotonic() + self.response_timeout_seconds
 
-            # Phase 1: Wait for a new model turn to appear
+            # Phase 1: Wait for a new model turn to appear (or fail fast on an AI Studio error)
+            saw_generating_p1 = False
+            idle_after_gen_p1 = 0
             while time.monotonic() < deadline:
                 if cancel_event and cancel_event.is_set():
                     await self._stop_generation(page)
                     raise InterruptedError("Prompt cancelled while waiting for response.")
 
+                page_error = await self._detect_page_error(page, prev_all_turns_count)
+                if page_error:
+                    log(f"[WebRouter] AI Studio returned an error: {page_error}", "error")
+                    raise WebPromptError(f"AI Studio error: {page_error}")
+
                 current_count = await model_turns_loc.count()
                 if current_count > prev_model_count:
                     break
+
+                still_generating = await self._is_generating(page)
+                if still_generating:
+                    saw_generating_p1 = True
+                    idle_after_gen_p1 = 0
+                elif saw_generating_p1:
+                    idle_after_gen_p1 += 1
+                    if idle_after_gen_p1 >= 10:
+                        page_error = await self._detect_page_error(page, prev_all_turns_count)
+                        detail = page_error or "Generation stopped without producing a model response."
+                        log(f"[WebRouter] AI Studio failed in Phase 1: {detail}", "error")
+                        raise WebPromptError(f"AI Studio error: {detail}")
+
                 await asyncio.sleep(0.25)
             else:
                 raise TimeoutError(
@@ -652,12 +871,19 @@ class WebPromptRouter:
             # Always poll the newest (last) model turn added after prev_model_count.
             last_text = ""
             stable_polls = 0
+            last_raw_turn_text = ""
+            idle_no_footer_polls = 0
             latest_turn = model_turns_loc.last
 
             while time.monotonic() < deadline:
                 if cancel_event and cancel_event.is_set():
                     await self._stop_generation(page)
                     raise InterruptedError("Prompt cancelled during generation.")
+
+                page_error = await self._detect_page_error(page, prev_all_turns_count)
+                if page_error:
+                    log(f"[WebRouter] AI Studio returned an error: {page_error}", "error")
+                    raise WebPromptError(f"AI Studio error: {page_error}")
 
                 # Capture the persistent chat ID as soon as AI Studio assigns it
                 live_id = _extract_chat_id(page.url)
@@ -675,6 +901,7 @@ class WebPromptRouter:
                     still_generating = await self._is_generating(page)
 
                     if footer_visible and not still_generating:
+                        idle_no_footer_polls = 0
                         current_text = await latest_turn.evaluate(EXTRACT_MODEL_TURN_JS)
                         if current_text == last_text:
                             stable_polls += 1
@@ -683,6 +910,28 @@ class WebPromptRouter:
                         else:
                             last_text = current_text
                             stable_polls = 0
+                    elif not still_generating:
+                        raw_turn_text = ""
+                        try:
+                            raw_turn_text = (await latest_turn.inner_text()).strip()
+                        except Exception:
+                            pass
+
+                        # Never treat an actively thinking or changing turn as stalled
+                        is_thinking_turn = bool(re.search(r"\bthinking\b", raw_turn_text, re.IGNORECASE))
+                        if is_thinking_turn or raw_turn_text != last_raw_turn_text:
+                            last_raw_turn_text = raw_turn_text
+                            idle_no_footer_polls = 0
+                        else:
+                            # Turn is completely frozen without a completion footer (e.g., unhandled error/abort).
+                            idle_no_footer_polls += 1
+                            if idle_no_footer_polls >= 30:
+                                snippet = re.sub(r"\s+", " ", raw_turn_text)[:240]
+                                detail = snippet or "Generation stopped without a valid model response."
+                                log(f"[WebRouter] AI Studio turn stalled without completion footer: {detail}", "error")
+                                raise WebPromptError(f"AI Studio error: {detail}")
+                    else:
+                        idle_no_footer_polls = 0
 
                 await asyncio.sleep(0.3)
             else:
@@ -843,28 +1092,70 @@ class WebPromptRouter:
         )
 
         loop = self._ensure_event_loop()
-        future = asyncio.run_coroutine_threadsafe(
-            self._send_prompt_async(
-                prompt_text=prompt_text,
-                model=model,
-                history_key=id(chat_history),
-                thinking_level=thinking_level,
-                chat_id=chat_id,
-                cancel_event=cancel_event,
-                user=user,
-            ),
-            loop,
-        )
+        history_key = id(chat_history)
+        delays = list(API_RATE_LIMIT_RETRY_DELAYS)
 
-        # Poll future so cancellation interrupts promptly
-        while True:
+        def _dispatch_once(target_chat_id: str | None) -> tuple[str, int, str | None]:
+            future = asyncio.run_coroutine_threadsafe(
+                self._send_prompt_async(
+                    prompt_text=prompt_text,
+                    model=model,
+                    history_key=history_key,
+                    thinking_level=thinking_level,
+                    chat_id=target_chat_id,
+                    cancel_event=cancel_event,
+                    user=user,
+                ),
+                loop,
+            )
+            # Poll future so cancellation interrupts promptly
+            while True:
+                try:
+                    return future.result(timeout=0.1)
+                except FutureTimeoutError:
+                    if cancel_event and cancel_event.is_set():
+                        future.cancel()
+                        raise InterruptedError("Prompt cancelled.")
+
+        existing_session = self._sessions_by_history_id.get(history_key)
+        effective_chat_id = chat_id or (existing_session.chat_id if existing_session else None)
+
+        for attempt, delay in enumerate(delays, start=1):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Prompt cancelled.")
             try:
-                response_text, total_tokens, captured_chat_id = future.result(timeout=0.1)
+                response_text, total_tokens, captured_chat_id = _dispatch_once(effective_chat_id)
                 break
-            except FutureTimeoutError:
-                if cancel_event and cancel_event.is_set():
-                    future.cancel()
-                    raise InterruptedError("Prompt cancelled.")
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                detail = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
+                jitter = random.uniform(0.0, API_RATE_LIMIT_JITTER_RATIO)
+                sleep_sec = round(delay * (1.0 + jitter), 2)
+                log(
+                    f"[WebRouter] Error on attempt {attempt}/{len(delays)} ({detail}). "
+                    f"Sleeping for {sleep_sec:.1f}s (base {delay}s + {jitter * 100:.0f}% jitter)...",
+                    "warning",
+                )
+                if cancel_event:
+                    if cancel_event.wait(sleep_sec):
+                        raise InterruptedError("Prompt cancelled during retry backoff.")
+                else:
+                    time.sleep(sleep_sec)
+        else:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Prompt cancelled.")
+            try:
+                log(f"[WebRouter] Final retry sending prompt to AI Studio (model={model})...", "debug")
+                response_text, total_tokens, captured_chat_id = _dispatch_once(effective_chat_id)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                delays_str = ", ".join(f"{d}s" for d in delays)
+                detail = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
+                msg = f"Exceeded web retry attempts ({delays_str}): {detail}"
+                log(f"[WebRouter] {msg}", "error")
+                raise WebPromptError(msg) from exc
 
         cost = {
             "input_cost": 0.0,

@@ -63,31 +63,55 @@ def execute(attributes: dict, content: dict | str, context_state: dict) -> str:
     if not cmd_string:
         return "[Error] No command provided."
 
-    try:
-        command_args = shlex.split(cmd_string)
-    except ValueError as exc:
-        return f"[Error] Invalid shell command syntax: {exc}"
-
-    if not command_args:
-        return "[Error] No command provided."
-
     whitelist_path = resolve_security_file("cmd_whitelist.md")
     blacklist_path = resolve_security_file("cmd_blacklist.md")
 
     WHITELIST = load_security_list(whitelist_path)
     BLACKLIST = load_security_list(blacklist_path) | BASELINE_BLACKLIST
 
+    # Separate symbolic shell operators from plain command-name blacklist entries
+    symbolic_blacklist = {op for op in BLACKLIST if not op.replace("_", "").replace("-", "").isalnum()}
+    word_blacklist = BLACKLIST - symbolic_blacklist
+
+    matched_shell_ops = [op for op in sorted(symbolic_blacklist) if op in cmd_string]
+    shlex_error: ValueError | None = None
+    try:
+        command_args = shlex.split(cmd_string)
+    except ValueError as exc:
+        shlex_error = exc
+        command_args = cmd_string.split()
+
+    if not command_args:
+        return "[Error] No command provided."
+
+    if shlex_error is not None and not matched_shell_ops:
+        return f"[Error] Invalid shell command syntax: {shlex_error}"
+
     base_cmd = command_args[0]
+    matched_word_blacklist = [w for w in sorted(word_blacklist) if w in command_args]
+    matched_blacklisted = matched_shell_ops + matched_word_blacklist
 
-    # Reject shell operators because execution does not invoke a shell.
-    if any(op in cmd_string for op in BLACKLIST):
-        return "[System] Command execution denied: shell operators are not supported."
+    def _format_op_label(op: str) -> str:
+        if op == "\n":
+            return "newline"
+        if op == "\r":
+            return "carriage-return"
+        return op
 
-    # Check Greylist (Command not explicitly whitelisted)
-    elif base_cmd not in WHITELIST:
+    needs_approval = bool(matched_blacklisted) or (base_cmd not in WHITELIST)
+    if needs_approval:
         from infrastructure import hud_client
 
-        prompt_text = f"Command '{base_cmd}' is not in cmd_whitelist.md. Approve execution?"
+        if matched_blacklisted:
+            ops_display = ", ".join(_format_op_label(op) for op in matched_blacklisted)
+            prompt_text = (
+                f"Command contains blacklisted operator/token ({ops_display}). Approve execution?"
+            )
+            cli_reason = f"contains blacklisted operator/token ({ops_display})"
+        else:
+            prompt_text = f"Command '{base_cmd}' is not in cmd_whitelist.md. Approve execution?"
+            cli_reason = f"'{base_cmd}' is not whitelisted"
+
         if ui_bridge.is_ui_active():
             res = ui_bridge.request_hitl(
                 agent_id=context_state.get("worker_id", "worker"),
@@ -109,7 +133,7 @@ def execute(attributes: dict, content: dict | str, context_state: dict) -> str:
         else:
             with TERMINAL_LOCK:
                 approval = input(
-                    f"\n[SECURITY ALERT] Command '{base_cmd}' is not whitelisted. Approve execution?\n"
+                    f"\n[SECURITY ALERT] Command {cli_reason}. Approve execution?\n"
                     f"Command: {cmd_string}\n(Y/N): "
                 )
             if approval.strip().lower() != "y":
@@ -120,10 +144,17 @@ def execute(attributes: dict, content: dict | str, context_state: dict) -> str:
     if cancel_event and cancel_event.is_set():
         return "[Error] Command cancelled by user."
 
+    # Use zsh -c only when the user explicitly approved a command containing shell operators
+    if matched_shell_ops:
+        shell_bin = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/sh"
+        popen_args = [shell_bin, "-c", cmd_string]
+    else:
+        popen_args = command_args
+
     proc = None
     try:
         proc = subprocess.Popen(
-            command_args,
+            popen_args,
             shell=False,
             cwd=context_state.get("workspace_root") or None,
             stdout=subprocess.PIPE,

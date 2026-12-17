@@ -1,10 +1,14 @@
 import {
   AgentIterationEvent,
+  AgentModelsConfig,
   AgentNodeData,
   AnalyzerReport,
   ChatTurn,
   CommandEvent,
+  DEFAULT_AGENT_MODELS,
+  DEFAULT_AVAILABLE_MODELS,
   DEFAULT_THINKING_LEVELS,
+  ModelOption,
   OrchestrationMode,
   RouterBackend,
   SessionSummary,
@@ -42,6 +46,7 @@ export interface DeployOptions {
   chat_id?: string;
   orchestration_mode?: OrchestrationMode;
   thinking_levels?: ThinkingLevelsConfig;
+  agent_models?: AgentModelsConfig;
   router_backend?: RouterBackend;
   turn_id?: string;
 }
@@ -53,8 +58,12 @@ export interface ISwarmBridge {
     chroma_status: 'Connected' | 'Indexing' | 'Offline';
     connected_tools: string[];
     default_router_backend?: RouterBackend;
+    chrome_headless?: boolean;
     default_thinking_levels?: Partial<ThinkingLevelsConfig>;
+    default_agent_models?: Partial<AgentModelsConfig>;
+    available_models?: ModelOption[];
   }>;
+  setChromeHeadless(headless: boolean): Promise<{ chrome_headless: boolean }>;
   setWorkspace(workspaceRoot: string): Promise<{ workspace_root: string }>;
   pickWorkspace(): Promise<{ cancelled: boolean; workspace_root: string }>;
   listWorkspaceFiles(query?: string): Promise<string[]>;
@@ -157,6 +166,16 @@ class LiveSwarmBridge implements ISwarmBridge {
     return res.json();
   }
 
+  async setChromeHeadless(headless: boolean) {
+    const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/chrome/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ headless }),
+    });
+    if (!res.ok) throw new Error('Failed to update Chrome mode');
+    return res.json();
+  }
+
   async setWorkspace(workspaceRoot: string) {
     const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/workspace`, {
       method: 'POST',
@@ -240,6 +259,7 @@ class LiveSwarmBridge implements ISwarmBridge {
         chat_id: options?.chat_id,
         orchestration_mode: options?.orchestration_mode || 'quick',
         thinking_levels: options?.thinking_levels,
+        agent_models: options?.agent_models,
         router_backend: options?.router_backend,
         turn_id: options?.turn_id,
       }),
@@ -358,8 +378,15 @@ class MockSwarmBridge implements ISwarmBridge {
       chroma_status: 'Connected' as const,
       connected_tools: ['Zsh', 'FileIO', 'ChromeCDP', 'ChromaDB'],
       default_router_backend: 'web' as RouterBackend,
+      chrome_headless: false,
       default_thinking_levels: { ...DEFAULT_THINKING_LEVELS },
+      default_agent_models: { ...DEFAULT_AGENT_MODELS },
+      available_models: [...DEFAULT_AVAILABLE_MODELS],
     };
+  }
+
+  async setChromeHeadless(headless: boolean) {
+    return { chrome_headless: headless };
   }
 
   async setWorkspace(workspaceRoot: string) {

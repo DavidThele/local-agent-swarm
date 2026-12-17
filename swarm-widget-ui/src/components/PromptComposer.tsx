@@ -4,6 +4,7 @@ import {
   Brain,
   ChevronDown,
   Cloud,
+  Cpu,
   FileCode2,
   GitBranch,
   Globe,
@@ -15,7 +16,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AgentModelsConfig,
   AVAILABLE_THINKING_LEVELS,
+  ModelOption,
   OrchestrationMode,
   RouterBackend,
   ThinkingLevel,
@@ -35,6 +38,9 @@ interface PromptComposerProps {
   onRouterBackendChange: (backend: RouterBackend) => void;
   thinkingLevels: ThinkingLevelsConfig;
   onThinkingLevelsChange: (next: ThinkingLevelsConfig) => void;
+  agentModels: AgentModelsConfig;
+  onAgentModelsChange: (next: AgentModelsConfig) => void;
+  availableModels: ModelOption[];
   workspaceRoot: string;
   isRunning: boolean;
   onSubmit: () => void;
@@ -91,6 +97,9 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   onRouterBackendChange,
   thinkingLevels,
   onThinkingLevelsChange,
+  agentModels,
+  onAgentModelsChange,
+  availableModels,
   workspaceRoot,
   isRunning,
   onSubmit,
@@ -100,6 +109,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [showThinkingMenu, setShowThinkingMenu] = useState(false);
+  const [showModelsMenu, setShowModelsMenu] = useState(false);
 
   // @ file mention autocomplete
   const [mentionRange, setMentionRange] = useState<{
@@ -198,6 +208,24 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
       : orchestrationMode === 'half'
       ? `${thinkingLevels.main_orchestrator} / ${thinkingLevels.worker}`
       : `${thinkingLevels.main_orchestrator} / ${thinkingLevels.sub_orchestrator} / ${thinkingLevels.worker}`;
+
+  const shortModelName = (modelId: string) => {
+    const found = availableModels.find((m) => m.id === modelId);
+    return found ? found.short_label : modelId.replace(/^gemini-/, '');
+  };
+
+  const activeModelIds =
+    orchestrationMode === 'quick'
+      ? [agentModels.quick_chat]
+      : orchestrationMode === 'half'
+      ? [agentModels.main_orchestrator, agentModels.worker]
+      : [agentModels.main_orchestrator, agentModels.sub_orchestrator, agentModels.worker];
+
+  const uniqueActiveModels = Array.from(new Set(activeModelIds));
+  const activeModelsSummary =
+    uniqueActiveModels.length === 1
+      ? shortModelName(uniqueActiveModels[0])
+      : activeModelIds.map(shortModelName).join(' / ');
 
   return (
     <div className="relative mx-auto w-full max-w-3xl px-4 pb-4 pt-2">
@@ -345,6 +373,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                 onClick={() => {
                   setShowModeMenu((v) => !v);
                   setShowThinkingMenu(false);
+                  setShowModelsMenu(false);
                 }}
                 className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800/90 bg-[#1A1A20] px-2.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800/80"
               >
@@ -399,6 +428,72 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
               )}
             </div>
 
+            {/* Agent Models Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowModelsMenu((v) => !v);
+                  setShowModeMenu(false);
+                  setShowThinkingMenu(false);
+                }}
+                title="Customize model per agent type"
+                className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800/90 bg-[#1A1A20] px-2.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800/80"
+              >
+                <Cpu className="h-3.5 w-3.5 text-zinc-400" />
+                <span className="max-w-[150px] truncate font-medium text-zinc-200">
+                  {activeModelsSummary}
+                </span>
+                <ChevronDown className="h-3 w-3 text-zinc-500" />
+              </button>
+
+              {showModelsMenu && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setShowModelsMenu(false)}
+                  />
+                  <div className="absolute bottom-full left-0 z-40 mb-2 w-80 rounded-xl border border-zinc-800 bg-[#141418] p-3 shadow-2xl">
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <span className="text-xs font-semibold text-zinc-100">
+                        Model per Agent
+                      </span>
+                      <span className="text-[10px] text-zinc-500">Applies on next turn</span>
+                    </div>
+                    <div className="space-y-2.5">
+                      {AGENT_THINKING_ROWS.map((row) => (
+                        <div key={row.key}>
+                          <div className="mb-1 flex items-baseline justify-between">
+                            <span className="text-xs font-medium text-zinc-200">{row.label}</span>
+                            <span className="text-[10px] text-zinc-500">{row.hint}</span>
+                          </div>
+                          <div className="relative">
+                            <select
+                              value={agentModels[row.key]}
+                              onChange={(e) =>
+                                onAgentModelsChange({
+                                  ...agentModels,
+                                  [row.key]: e.target.value,
+                                })
+                              }
+                              className="w-full appearance-none rounded-lg border border-zinc-800/90 bg-[#0D0D11] py-1.5 pl-2.5 pr-7 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 focus:border-zinc-600 focus:outline-none"
+                            >
+                              {availableModels.map((m) => (
+                                <option key={m.id} value={m.id} className="bg-[#141418] text-zinc-100">
+                                  {m.label}
+                                </option>
+                              ))}
+                            </select>
+                            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
             {/* Thinking Levels Popover */}
             <div className="relative">
               <button
@@ -406,6 +501,7 @@ export const PromptComposer: React.FC<PromptComposerProps> = ({
                 onClick={() => {
                   setShowThinkingMenu((v) => !v);
                   setShowModeMenu(false);
+                  setShowModelsMenu(false);
                 }}
                 title="Customize thinking level per agent type"
                 className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800/90 bg-[#1A1A20] px-2.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800/80"
