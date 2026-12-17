@@ -7,6 +7,7 @@ import {
   GitBranch,
   Loader2,
   Network,
+  RotateCcw,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -27,6 +28,7 @@ interface ChatViewProps {
   agentTurns: AgentIterationEvent[];
   blockers: HITLBlocker[];
   workspaceRoot: string;
+  isAnyRunning?: boolean;
   onResolveHitl: (
     blockerId: string,
     agentId: string,
@@ -34,6 +36,7 @@ interface ChatViewProps {
   ) => void;
   onInspectTurnInNodes: (turnId: string) => void;
   onOpenFeedback: () => void;
+  onRetryTurn?: (turn: ChatTurn) => void;
 }
 
 const CopyButton: React.FC<{ text: string }> = ({ text }) => {
@@ -71,9 +74,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   agentTurns,
   blockers,
   workspaceRoot,
+  isAnyRunning = false,
   onResolveHitl,
   onInspectTurnInNodes,
   onOpenFeedback,
+  onRetryTurn,
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -228,37 +233,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       ) : null}
 
                       {/* Response Action Bar */}
-                      {!isRunning && resultText && (
-                        <div className="flex flex-wrap items-center gap-1 pt-1">
-                          <CopyButton text={copyPayload} />
-                          <button
-                            type="button"
-                            onClick={() => onInspectTurnInNodes(turn.turn_id)}
-                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-800/80 hover:text-zinc-200"
-                          >
-                            <Network className="h-3 w-3" />
-                            <span>View in Node Graph</span>
-                          </button>
-                          {idx === turns.length - 1 && (
+                      {!isRunning && (resultText || turn.status === 'failed') && (() => {
+                        const mainAgent = turnAgents.find(
+                          (a) => a.agent_id === (turn.root_agent_id || 'main') || a.type === 'Main'
+                        );
+                        const isFailed = turn.status === 'failed' || mainAgent?.status === 'failed';
+                        return (
+                          <div className="flex flex-wrap items-center gap-1 pt-1">
+                            {isFailed && onRetryTurn && (
+                              <button
+                                type="button"
+                                disabled={isAnyRunning}
+                                onClick={() => onRetryTurn(turn)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:border-rose-500/70 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                                title="Retry this prompt"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>Retry</span>
+                              </button>
+                            )}
+                            {resultText && <CopyButton text={copyPayload} />}
                             <button
                               type="button"
-                              onClick={onOpenFeedback}
+                              onClick={() => onInspectTurnInNodes(turn.turn_id)}
                               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-800/80 hover:text-zinc-200"
                             >
-                              <Sparkles className="h-3 w-3" />
-                              <span>Analyze Run</span>
+                              <Network className="h-3 w-3" />
+                              <span>View in Node Graph</span>
                             </button>
-                          )}
-                          <span className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-zinc-600">
-                            <GitBranch className="h-3 w-3" />
-                            {turn.orchestration_mode === 'quick'
-                              ? 'Quick Chat'
-                              : turn.orchestration_mode === 'half'
-                              ? 'Half Swarm'
-                              : 'Full Swarm'}
-                          </span>
-                        </div>
-                      )}
+                            {idx === turns.length - 1 && (
+                              <button
+                                type="button"
+                                onClick={onOpenFeedback}
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-800/80 hover:text-zinc-200"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                <span>Analyze Run</span>
+                              </button>
+                            )}
+                            <span className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-zinc-600">
+                              <GitBranch className="h-3 w-3" />
+                              {turn.orchestration_mode === 'quick'
+                                ? 'Quick Chat'
+                                : turn.orchestration_mode === 'half'
+                                ? 'Half Swarm'
+                                : 'Full Swarm'}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </>
                   );
                 })()}

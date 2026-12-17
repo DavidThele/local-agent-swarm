@@ -43,11 +43,22 @@ from infrastructure.logging import get_debug_log_offset, log
 from infrastructure.models import MODELS_CONFIG
 from infrastructure.parser import parse_llm_output
 from infrastructure.workspace import create_chat_instance, init_global_workspace
+from pipelines.ingestor_pipeline import process_telemetry
+from pipelines.log_ingestor_wrapper import (
+    get_log_files_status,
+    ingest_all_unprocessed_logs,
+    process_log_file,
+)
 from pipelines.swarm_analyzer import analyze_session
 from runtime import (
+    ANALYZER_ORCHESTRATOR_MODEL,
+    ANALYZER_SUBAGENT_MODEL,
+    DATA_DIR,
     DB_DIR,
     DEFAULT_PROMPT_ROUTER_BACKEND,
     GLOBAL_ROOT,
+    INGESTOR_MODEL,
+    LOG_LINES_PER_CHUNK,
     REPO_ROOT,
     SHUTDOWN_TIMEOUT_SECONDS,
 )
@@ -64,7 +75,53 @@ app.add_middleware(
 )
 
 # Server runtime state
-_ACTIVE_WORKSPACE: Path = Path.cwd().resolve()
+_UI_SETTINGS_PATH: Path = GLOBAL_ROOT / "config" / "ui_settings.json"
+_UI_SETTINGS_LOCK = threading.Lock()
+
+
+def _load_ui_settings() -> dict[str, Any]:
+    try:
+        if _UI_SETTINGS_PATH.exists():
+            data = json.loads(_UI_SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as exc:
+        log(f"[SwarmServer] Failed to load UI settings: {exc}", "debug")
+    return {}
+
+
+def _save_ui_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    with _UI_SETTINGS_LOCK:
+        current = _load_ui_settings()
+        for key, value in patch.items():
+            if value is None:
+                continue
+            if isinstance(value, dict) and isinstance(current.get(key), dict):
+                merged = dict(current[key])
+                merged.update(value)
+                current[key] = merged
+            else:
+                current[key] = value
+        try:
+            _UI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _UI_SETTINGS_PATH.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log(f"[SwarmServer] Failed to save UI settings: {exc}", "warning")
+        return current
+
+
+_INITIAL_UI_SETTINGS = _load_ui_settings()
+_saved_ws = _INITIAL_UI_SETTINGS.get("workspace_root")
+if isinstance(_saved_ws, str) and _saved_ws.strip():
+    _candidate_ws = Path(_saved_ws).expanduser().resolve()
+    _ACTIVE_WORKSPACE: Path = _candidate_ws if _candidate_ws.is_dir() else Path.cwd().resolve()
+else:
+    _ACTIVE_WORKSPACE = Path.cwd().resolve()
+
+if isinstance(_INITIAL_UI_SETTINGS.get("chrome_headless"), bool):
+    prompt_router.set_chrome_headless(_INITIAL_UI_SETTINGS["chrome_headless"])
+    chrome_exec.set_headless(_INITIAL_UI_SETTINGS["chrome_headless"])
+
 _ACTIVE_CHAT_ID: str = ""
 _WS_CLIENTS: set[WebSocket] = set()
 _WS_LOCK = asyncio.Lock()
@@ -328,6 +385,11 @@ class HitlResolveReq(BaseModel):
 class AnalyzeSwarmReq(BaseModel):
     chat_id: str = ""
     user_feedback: str = ""
+    router_backend: str | None = None
+    orchestrator_model: str | None = None
+    orchestrator_thinking_level: str | None = None
+    subagent_model: str | None = None
+    subagent_thinking_level: str | None = None
 
 
 class CancelAgentReq(BaseModel):
@@ -377,12 +439,30 @@ def _get_available_agent_models() -> list[dict[str, str]]:
 
 
 def _format_analyzer_payload(chat_id: str, analysis: dict[str, Any], duration_sec: float) -> dict[str, Any]:
+    raw_subreports = analysis.get("subagent_reports") or {}
+    formatted_subreports = []
+    for name, rep in raw_subreports.items():
+        if not isinstance(rep, dict):
+            continue
+        formatted_subreports.append({
+            "agent": str(rep.get("agent") or name),
+            "status": str(rep.get("status") or "completed"),
+            "findings": str(rep.get("findings") or "").strip(),
+            "proposals": str(rep.get("proposals") or "").strip(),
+            "rationale": str(rep.get("rationale") or "").strip(),
+            "cost_usd": round(float(rep.get("cost_usd", 0.0) or 0.0), 6),
+            "model": str(rep.get("model") or ""),
+        })
     return {
         "chat_id": chat_id,
         "efficiency_score": analysis.get("efficiency_score") or "N/A",
         "bottlenecks": analysis.get("bottlenecks") or "None detected.",
         "recommendations": analysis.get("recommendations") or "None.",
+        "decisions": analysis.get("decisions") or "",
         "modifications": analysis.get("modifications", []),
+        "subagent_reports": formatted_subreports,
+        "analytics": analysis.get("analytics"),
+        "router_backend": analysis.get("router_backend"),
         "cost_usd": round(float(analysis.get("cost_usd", analysis.get("cost", 0.0))), 6),
         "duration_sec": round(duration_sec, 1),
         "user_feedback": analysis.get("user_feedback", ""),
@@ -393,27 +473,119 @@ class ChromeModeReq(BaseModel):
     headless: bool
 
 
+class SaveUiSettingsReq(BaseModel):
+    workspace_root: str | None = None
+    orchestration_mode: str | None = None
+    router_backend: str | None = None
+    chrome_headless: bool | None = None
+    thinking_levels: dict[str, str] | None = None
+    agent_models: dict[str, str] | None = None
+    analyzer: dict[str, str] | None = None
+
+
+def _get_saved_analyzer_config() -> dict[str, str]:
+    saved = _load_ui_settings().get("analyzer")
+    saved = saved if isinstance(saved, dict) else {}
+    return {
+        "orchestrator_model": str(
+            saved.get("orchestrator_model") or ANALYZER_ORCHESTRATOR_MODEL
+        ).strip(),
+        "orchestrator_thinking_level": str(
+            saved.get("orchestrator_thinking_level") or "High"
+        ).strip(),
+        "subagent_model": str(
+            saved.get("subagent_model") or ANALYZER_SUBAGENT_MODEL
+        ).strip(),
+        "subagent_thinking_level": str(
+            saved.get("subagent_thinking_level") or "Low"
+        ).strip(),
+    }
+
+
 @app.get("/api/config")
 def get_config():
-    default_backend = os.environ.get("PROMPT_ROUTER_BACKEND", DEFAULT_PROMPT_ROUTER_BACKEND).strip().lower()
+    saved = _load_ui_settings()
+    default_backend = (
+        saved.get("router_backend")
+        or os.environ.get("PROMPT_ROUTER_BACKEND", DEFAULT_PROMPT_ROUTER_BACKEND)
+    ).strip().lower()
     if default_backend not in ("api", "web"):
         default_backend = "web"
+
+    default_mode = str(saved.get("orchestration_mode") or "quick").strip().lower()
+    if default_mode not in ("quick", "half", "full"):
+        default_mode = "quick"
+
+    thinking_levels = {
+        role.value: level for role, level in AGENT_THINKING_LEVEL_DEFAULTS.items()
+    }
+    if isinstance(saved.get("thinking_levels"), dict):
+        for k, v in saved["thinking_levels"].items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                thinking_levels[k] = v.strip()
+
+    agent_models = {
+        role.value: model_id for role, model_id in AGENT_MODEL_DEFAULTS.items()
+    }
+    if isinstance(saved.get("agent_models"), dict):
+        for k, v in saved["agent_models"].items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                agent_models[k] = v.strip()
+
     return {
         "workspace_root": str(_ACTIVE_WORKSPACE),
         "chroma_status": _check_chroma_status(),
         "connected_tools": ["Zsh", "FileIO", "ChromeCDP", "ChromaDB"],
         "agent_thinking_timeout_seconds": AGENT_THINKING_TIMEOUT_SECONDS,
+        "default_orchestration_mode": default_mode,
         "default_router_backend": default_backend,
         "chrome_headless": prompt_router.get_chrome_headless(),
-        "default_thinking_levels": {
-            role.value: level for role, level in AGENT_THINKING_LEVEL_DEFAULTS.items()
-        },
+        "default_thinking_levels": thinking_levels,
         "available_thinking_levels": ["Low", "Medium", "High", "Extra High"],
-        "default_agent_models": {
-            role.value: model_id for role, model_id in AGENT_MODEL_DEFAULTS.items()
-        },
+        "default_agent_models": agent_models,
+        "default_analyzer_config": _get_saved_analyzer_config(),
         "available_models": _get_available_agent_models(),
     }
+
+
+@app.post("/api/config/settings")
+def save_config_settings(req: SaveUiSettingsReq):
+    global _ACTIVE_WORKSPACE
+    patch: dict[str, Any] = {}
+    if req.workspace_root:
+        candidate = Path(req.workspace_root).expanduser().resolve()
+        if candidate.is_dir():
+            _ACTIVE_WORKSPACE = candidate
+            patch["workspace_root"] = str(_ACTIVE_WORKSPACE)
+    if req.orchestration_mode in ("quick", "half", "full"):
+        patch["orchestration_mode"] = req.orchestration_mode
+    if req.router_backend in ("api", "web"):
+        patch["router_backend"] = req.router_backend
+    if isinstance(req.chrome_headless, bool):
+        prompt_router.set_chrome_headless(req.chrome_headless)
+        chrome_exec.set_headless(req.chrome_headless)
+        patch["chrome_headless"] = req.chrome_headless
+    if isinstance(req.thinking_levels, dict):
+        patch["thinking_levels"] = req.thinking_levels
+    if isinstance(req.agent_models, dict):
+        patch["agent_models"] = req.agent_models
+    if isinstance(req.analyzer, dict):
+        clean_analyzer = {
+            k: v.strip()
+            for k, v in req.analyzer.items()
+            if k in (
+                "orchestrator_model",
+                "orchestrator_thinking_level",
+                "subagent_model",
+                "subagent_thinking_level",
+            )
+            and isinstance(v, str)
+            and v.strip()
+        }
+        if clean_analyzer:
+            patch["analyzer"] = clean_analyzer
+    saved = _save_ui_settings(patch)
+    return {"status": "saved", "settings": saved}
 
 
 @app.post("/api/chrome/mode")
@@ -422,6 +594,7 @@ def set_chrome_mode(req: ChromeModeReq):
     headless = bool(req.headless)
     prompt_router.set_chrome_headless(headless)
     chrome_exec.set_headless(headless)
+    _save_ui_settings({"chrome_headless": headless})
     return {"chrome_headless": headless}
 
 
@@ -447,6 +620,7 @@ def set_workspace(req: WorkspaceUpdateReq):
     if not candidate.exists() or not candidate.is_dir():
         raise HTTPException(status_code=400, detail=f"Directory not found: {candidate}")
     _ACTIVE_WORKSPACE = candidate
+    _save_ui_settings({"workspace_root": str(_ACTIVE_WORKSPACE)})
     return {"workspace_root": str(_ACTIVE_WORKSPACE)}
 
 
@@ -465,6 +639,7 @@ def pick_workspace_folder():
         picked = Path(res.stdout.strip()).expanduser().resolve()
         if picked.is_dir():
             _ACTIVE_WORKSPACE = picked
+            _save_ui_settings({"workspace_root": str(_ACTIVE_WORKSPACE)})
         return {"cancelled": False, "workspace_root": str(_ACTIVE_WORKSPACE)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Folder picker failed: {exc}")
@@ -741,6 +916,14 @@ def deploy_swarm(req: DeploySwarmReq):
     if router_backend not in ("api", "web"):
         router_backend = None
 
+    _save_ui_settings({
+        "workspace_root": str(_ACTIVE_WORKSPACE),
+        "orchestration_mode": mode,
+        "router_backend": router_backend,
+        "thinking_levels": dict(req.thinking_levels or {}) or None,
+        "agent_models": dict(req.agent_models or {}) or None,
+    })
+
     existing_turns = _load_turns_manifest(Path(local_chat_dir))
     turn_index = len(existing_turns) + 1
     turn_id = (req.turn_id or "").strip() or f"turn_{turn_index}_{uuid.uuid4().hex[:6]}"
@@ -858,7 +1041,15 @@ def deploy_swarm(req: DeploySwarmReq):
 
             if req.run_optimizer and not result.get("cancelled"):
                 opt_started = time.time()
-                analysis = analyze_session(str(final_chat_dir))
+                analyzer_cfg = _get_saved_analyzer_config()
+                analysis = analyze_session(
+                    str(final_chat_dir),
+                    router_backend=router_backend,
+                    orchestrator_model=analyzer_cfg["orchestrator_model"],
+                    orchestrator_thinking_level=analyzer_cfg["orchestrator_thinking_level"],
+                    subagent_model=analyzer_cfg["subagent_model"],
+                    subagent_thinking_level=analyzer_cfg["subagent_thinking_level"],
+                )
                 if analysis.get("status") == "completed":
                     payload = _format_analyzer_payload(
                         final_chat_id,
@@ -914,8 +1105,21 @@ def analyze_swarm_session(req: AnalyzeSwarmReq):
         raise HTTPException(status_code=404, detail=f"Session '{target_chat_id}' not found")
 
     started_at = time.time()
+    analyzer_cfg = _get_saved_analyzer_config()
     try:
-        analysis = analyze_session(str(chat_dir), user_feedback=req.user_feedback)
+        analysis = analyze_session(
+            str(chat_dir),
+            user_feedback=req.user_feedback,
+            router_backend=req.router_backend,
+            orchestrator_model=req.orchestrator_model or analyzer_cfg["orchestrator_model"],
+            orchestrator_thinking_level=(
+                req.orchestrator_thinking_level or analyzer_cfg["orchestrator_thinking_level"]
+            ),
+            subagent_model=req.subagent_model or analyzer_cfg["subagent_model"],
+            subagent_thinking_level=(
+                req.subagent_thinking_level or analyzer_cfg["subagent_thinking_level"]
+            ),
+        )
     except Exception as exc:
         log(f"[SwarmServer] Analyzer failed for {target_chat_id}: {exc}", "error")
         raise HTTPException(status_code=500, detail=f"Analyzer failed: {exc}")
@@ -945,6 +1149,272 @@ def cancel_agent_http(req: CancelAgentReq):
     if not cancelled_ids:
         raise HTTPException(status_code=404, detail=f"Agent '{req.agent_id}' is not active")
     return {"status": "cancelling", "cancelled_agent_ids": cancelled_ids}
+
+
+# ============================================================================
+# LOG INGESTOR WRAPPER & INGESTOR PIPELINE ENDPOINTS
+# ============================================================================
+class IngestorConfigReq(BaseModel):
+    backend: str | None = None
+    model: str | None = None
+    thinking_level: str | None = None
+    lines_per_chunk: int | None = None
+    include_today: bool | None = None
+
+
+class IngestorRunReq(BaseModel):
+    action: str = "all"  # "all" | "date" | "raw"
+    date_str: str | None = None
+    raw_text: str | None = None
+    backend: str | None = None
+    model: str | None = None
+    thinking_level: str | None = None
+    lines_per_chunk: int | None = None
+    include_today: bool = False
+
+
+_INGESTOR_LOCK = threading.Lock()
+_INGESTOR_CANCEL_EVENT = threading.Event()
+_INGESTOR_STATE: dict[str, Any] = {
+    "running": False,
+    "status": "idle",  # "idle" | "running" | "completed" | "cancelled" | "error"
+    "action": None,
+    "current_file": None,
+    "current_line": 0,
+    "total_lines": 0,
+    "chunks_processed": 0,
+    "added": 0,
+    "deleted": 0,
+    "cost_usd": 0.0,
+    "started_at": None,
+    "duration_sec": 0.0,
+    "error": None,
+    "logs": [],
+}
+
+
+def _get_saved_ingestor_config() -> dict[str, Any]:
+    saved = _load_ui_settings().get("ingestor")
+    saved = saved if isinstance(saved, dict) else {}
+    backend = str(
+        saved.get("backend")
+        or _load_ui_settings().get("router_backend")
+        or os.environ.get("PROMPT_ROUTER_BACKEND", DEFAULT_PROMPT_ROUTER_BACKEND)
+    ).strip().lower()
+    if backend not in ("api", "web"):
+        backend = "web"
+    model = str(saved.get("model") or INGESTOR_MODEL).strip()
+    thinking_level = str(saved.get("thinking_level") or "Default").strip()
+    try:
+        lines_per_chunk = int(saved.get("lines_per_chunk") or LOG_LINES_PER_CHUNK)
+    except (TypeError, ValueError):
+        lines_per_chunk = LOG_LINES_PER_CHUNK
+    include_today = bool(saved.get("include_today", False))
+    return {
+        "backend": backend,
+        "model": model,
+        "thinking_level": thinking_level,
+        "lines_per_chunk": max(10, min(lines_per_chunk, 2000)),
+        "include_today": include_today,
+    }
+
+
+def _append_ingestor_log(message: str, level: str = "info") -> None:
+    entry = {
+        "timestamp": datetime.now().strftime("%H:%M:%S"),
+        "level": level,
+        "message": message,
+    }
+    with _INGESTOR_LOCK:
+        _INGESTOR_STATE["logs"].append(entry)
+        if len(_INGESTOR_STATE["logs"]) > 250:
+            _INGESTOR_STATE["logs"] = _INGESTOR_STATE["logs"][-250:]
+
+
+def _snapshot_ingestor_status() -> dict[str, Any]:
+    with _INGESTOR_LOCK:
+        snap = dict(_INGESTOR_STATE)
+        snap["logs"] = list(_INGESTOR_STATE["logs"])
+        if snap["running"] and snap["started_at"]:
+            snap["duration_sec"] = round(time.time() - float(snap["started_at"]), 1)
+    return {
+        **snap,
+        "config": _get_saved_ingestor_config(),
+        "files": get_log_files_status(),
+        "log_dir": str(DATA_DIR),
+        "db_dir": str(DB_DIR),
+    }
+
+
+@app.get("/api/ingestor/status")
+def get_ingestor_status():
+    return _snapshot_ingestor_status()
+
+
+@app.post("/api/ingestor/config")
+def save_ingestor_config(req: IngestorConfigReq):
+    patch: dict[str, Any] = {}
+    if req.backend in ("api", "web"):
+        patch["backend"] = req.backend
+    if req.model and req.model.strip():
+        patch["model"] = req.model.strip()
+    if req.thinking_level and req.thinking_level.strip():
+        patch["thinking_level"] = req.thinking_level.strip()
+    if req.lines_per_chunk is not None and int(req.lines_per_chunk) > 0:
+        patch["lines_per_chunk"] = max(10, min(int(req.lines_per_chunk), 2000))
+    if isinstance(req.include_today, bool):
+        patch["include_today"] = req.include_today
+    _save_ui_settings({"ingestor": patch})
+    return {"status": "saved", "config": _get_saved_ingestor_config()}
+
+
+@app.post("/api/ingestor/run")
+def run_ingestor_job(req: IngestorRunReq):
+    action = (req.action or "all").strip().lower()
+    if action not in ("all", "date", "raw"):
+        raise HTTPException(status_code=400, detail=f"Invalid ingestor action: {action}")
+    if action == "date" and not (req.date_str or "").strip():
+        raise HTTPException(status_code=400, detail="date_str is required for action='date'")
+    if action == "raw" and not (req.raw_text or "").strip():
+        raise HTTPException(status_code=400, detail="raw_text is required for action='raw'")
+
+    cfg = _get_saved_ingestor_config()
+    backend = (req.backend or cfg["backend"]).strip().lower()
+    if backend not in ("api", "web"):
+        backend = cfg["backend"]
+    model = (req.model or cfg["model"]).strip() or INGESTOR_MODEL
+    thinking_level = (req.thinking_level or cfg["thinking_level"]).strip() or "Default"
+    lines_per_chunk = (
+        max(10, min(int(req.lines_per_chunk), 2000))
+        if req.lines_per_chunk is not None and int(req.lines_per_chunk) > 0
+        else cfg["lines_per_chunk"]
+    )
+    include_today = bool(req.include_today)
+
+    _save_ui_settings({
+        "ingestor": {
+            "backend": backend,
+            "model": model,
+            "thinking_level": thinking_level,
+            "lines_per_chunk": lines_per_chunk,
+            "include_today": include_today,
+        }
+    })
+
+    with _INGESTOR_LOCK:
+        if _INGESTOR_STATE["running"]:
+            raise HTTPException(status_code=409, detail="An ingestion job is already running")
+        _INGESTOR_CANCEL_EVENT.clear()
+        _INGESTOR_STATE.update({
+            "running": True,
+            "status": "running",
+            "action": action,
+            "current_file": f"{req.date_str}/activity.log" if action == "date" else ("raw_telemetry" if action == "raw" else None),
+            "current_line": 0,
+            "total_lines": 0,
+            "chunks_processed": 0,
+            "added": 0,
+            "deleted": 0,
+            "cost_usd": 0.0,
+            "started_at": time.time(),
+            "duration_sec": 0.0,
+            "error": None,
+            "logs": [],
+        })
+
+    def _on_progress(event: dict) -> None:
+        msg = event.get("message")
+        lvl = event.get("level", "info")
+        if msg:
+            _append_ingestor_log(str(msg), str(lvl))
+        with _INGESTOR_LOCK:
+            if "current_file" in event:
+                _INGESTOR_STATE["current_file"] = event["current_file"]
+            if "current_line" in event:
+                _INGESTOR_STATE["current_line"] = int(event["current_line"] or 0)
+            if "total_lines" in event:
+                _INGESTOR_STATE["total_lines"] = int(event["total_lines"] or 0)
+            chunk_stats = event.get("chunk_stats")
+            if isinstance(chunk_stats, dict):
+                _INGESTOR_STATE["chunks_processed"] += 1
+                _INGESTOR_STATE["added"] += int(chunk_stats.get("added", 0))
+                _INGESTOR_STATE["deleted"] += int(chunk_stats.get("deleted", 0))
+                _INGESTOR_STATE["cost_usd"] = round(
+                    float(_INGESTOR_STATE["cost_usd"]) + float(chunk_stats.get("cost_usd", 0.0)),
+                    6,
+                )
+
+    def _worker() -> None:
+        started = time.time()
+        try:
+            _append_ingestor_log(
+                f"Starting ingestor ({action}) | backend={backend} | model={model} | thinking={thinking_level}",
+                "info",
+            )
+            if action == "all":
+                res = ingest_all_unprocessed_logs(
+                    include_today=include_today,
+                    model=model,
+                    backend=backend,
+                    thinking_level=thinking_level,
+                    lines_per_chunk=lines_per_chunk,
+                    cancel_event=_INGESTOR_CANCEL_EVENT,
+                    progress_callback=_on_progress,
+                )
+                final_status = str(res.get("status") or "completed")
+            elif action == "date":
+                res = process_log_file(
+                    str(req.date_str).strip(),
+                    model=model,
+                    backend=backend,
+                    thinking_level=thinking_level,
+                    lines_per_chunk=lines_per_chunk,
+                    cancel_event=_INGESTOR_CANCEL_EVENT,
+                    progress_callback=_on_progress,
+                )
+                final_status = str(res.get("status") or "completed")
+            else:
+                def _raw_cb(msg: str, lvl: str) -> None:
+                    _append_ingestor_log(msg, lvl)
+
+                res = process_telemetry(
+                    str(req.raw_text),
+                    model=model,
+                    backend=backend,
+                    thinking_level=thinking_level,
+                    cancel_event=_INGESTOR_CANCEL_EVENT,
+                    progress_callback=_raw_cb,
+                )
+                with _INGESTOR_LOCK:
+                    _INGESTOR_STATE["chunks_processed"] = 1
+                    _INGESTOR_STATE["added"] = int(res.get("added", 0))
+                    _INGESTOR_STATE["deleted"] = int(res.get("deleted", 0))
+                    _INGESTOR_STATE["cost_usd"] = round(float(res.get("cost_usd", 0.0)), 6)
+                final_status = "cancelled" if res.get("cancelled") else "completed"
+
+            with _INGESTOR_LOCK:
+                _INGESTOR_STATE["running"] = False
+                _INGESTOR_STATE["status"] = final_status
+                _INGESTOR_STATE["duration_sec"] = round(time.time() - started, 1)
+        except Exception as exc:
+            log(f"[SwarmServer] Ingestor job failed: {exc}", "error")
+            _append_ingestor_log(f"Ingestor failed: {exc}", "error")
+            with _INGESTOR_LOCK:
+                _INGESTOR_STATE["running"] = False
+                _INGESTOR_STATE["status"] = "error"
+                _INGESTOR_STATE["error"] = str(exc)
+                _INGESTOR_STATE["duration_sec"] = round(time.time() - started, 1)
+
+    t = threading.Thread(target=_worker, name=f"ingestor_{action}", daemon=True)
+    t.start()
+    return _snapshot_ingestor_status()
+
+
+@app.post("/api/ingestor/stop")
+def stop_ingestor_job():
+    _INGESTOR_CANCEL_EVENT.set()
+    _append_ingestor_log("Stop requested by user. Cancelling active step...", "warning")
+    return _snapshot_ingestor_status()
 
 
 # ============================================================================

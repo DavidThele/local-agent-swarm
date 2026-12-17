@@ -49,6 +49,20 @@ export const DEFAULT_AGENT_MODELS: AgentModelsConfig = {
   worker: 'gemini-4-hydrogen',
 };
 
+export interface AnalyzerSettingsConfig {
+  orchestrator_model: string;
+  orchestrator_thinking_level: ThinkingLevel;
+  subagent_model: string;
+  subagent_thinking_level: ThinkingLevel;
+}
+
+export const DEFAULT_ANALYZER_SETTINGS: AnalyzerSettingsConfig = {
+  orchestrator_model: 'gemini-4-hydrogen',
+  orchestrator_thinking_level: 'High',
+  subagent_model: 'gemini-3.5-flash-lite',
+  subagent_thinking_level: 'Low',
+};
+
 export const DEFAULT_AVAILABLE_MODELS: ModelOption[] = [
   { id: 'gemini-4-argon', label: 'Gemini 4 Argon', short_label: 'Argon' },
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', short_label: 'Carbon' },
@@ -159,10 +173,43 @@ export interface SessionSummary {
 }
 
 export interface AnalyzerModification {
-  type: 'UpdateAgentsMd' | 'UpsertSkill';
+  type: 'UpdateAgentsMd' | 'UpdateRolePrompt' | 'UpsertSkill';
   target_file: string;
   summary: string;
   content: string;
+}
+
+export interface SubagentReportSummary {
+  agent: string;
+  status: string;
+  findings: string;
+  proposals: string;
+  rationale: string;
+  cost_usd: number;
+  model?: string;
+}
+
+export interface AgentAnalyticsSlice {
+  agent_id: string;
+  agent_type: string;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  thinking_tokens: number;
+  total_tokens: number;
+  thinking_sec: number;
+  iterations: number;
+}
+
+export interface AnalyzerAnalytics {
+  by_agent: AgentAnalyticsSlice[];
+  totals: {
+    cost_usd: number;
+    total_tokens: number;
+    thinking_sec: number;
+    agent_count: number;
+    total_iterations: number;
+  };
 }
 
 export interface AnalyzerReport {
@@ -170,10 +217,59 @@ export interface AnalyzerReport {
   efficiency_score: string;
   bottlenecks: string;
   recommendations: string;
+  decisions?: string;
   modifications: AnalyzerModification[];
+  subagent_reports?: SubagentReportSummary[];
+  analytics?: AnalyzerAnalytics;
+  router_backend?: RouterBackend;
   cost_usd: number;
   duration_sec: number;
   user_feedback?: string;
+}
+
+export interface IngestorConfig {
+  backend: RouterBackend;
+  model: string;
+  thinking_level: string;
+  lines_per_chunk: number;
+  include_today: boolean;
+}
+
+export interface IngestorLogFile {
+  date: string;
+  log_key: string;
+  total_lines: number;
+  processed_lines: number;
+  remaining_lines: number;
+  is_today: boolean;
+  status: 'completed' | 'partial' | 'pending';
+}
+
+export interface IngestorLogEntry {
+  timestamp: string;
+  level: string;
+  message: string;
+}
+
+export interface IngestorStatusResponse {
+  running: boolean;
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'error';
+  action: 'all' | 'date' | 'raw' | null;
+  current_file: string | null;
+  current_line: number;
+  total_lines: number;
+  chunks_processed: number;
+  added: number;
+  deleted: number;
+  cost_usd: number;
+  started_at: number | null;
+  duration_sec: number;
+  error: string | null;
+  logs: IngestorLogEntry[];
+  config: IngestorConfig;
+  files: IngestorLogFile[];
+  log_dir: string;
+  db_dir: string;
 }
 
 export type SwarmSocketEvent =

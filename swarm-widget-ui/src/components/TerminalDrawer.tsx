@@ -62,6 +62,9 @@ function stripXmlFormatting(raw: string, preserveXml: boolean): string {
   if (preserveXml) return raw.trim();
 
   let cleaned = raw
+    .replace(/\]\]\]\]><!\[CDATA\[>/g, ']]>')
+    .replace(/<!\[CDATA\[/g, '')
+    .replace(/\]\]>/g, '')
     .replace(
       /<\/(?:Summary|Result|Content|Instructions|DoD|Context|Thought|Plan|Answer|Command|Zsh|WriteFile|ReadFile|MarkDone|Question|SpawnAgent|WaitForAgents|SearchDB|Chrome|ListDirectory)>/gi,
       '\n'

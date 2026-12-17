@@ -1,13 +1,15 @@
-
-import os
 import json
+import os
 import shutil
-from uuid import UUID
+import threading
+from datetime import date, datetime
 from pathlib import Path
+from typing import Callable
+from uuid import UUID
+
+from infrastructure.logging import log
 from infrastructure.scrubber import scrub_text
 from pipelines.ingestor_pipeline import process_telemetry
-from infrastructure.logging import log
-from datetime import date, datetime
 from runtime import (
     DATA_DIR as LOG_DIR,
     DB_DIR,
@@ -41,6 +43,7 @@ def backup_database() -> Path:
     log(f"[Wrapper] Database backup created at {backup_path}", "success")
     return backup_path
 
+
 def load_state() -> dict:
     """Loads the ingestion tracker state."""
     if STATE_FILE.exists():
@@ -48,109 +51,360 @@ def load_state() -> dict:
             return json.load(f)
     return {}
 
+
 def save_state(state: dict):
     """Saves the ingestion tracker state to disk."""
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=4)
 
-def process_log_file(date_str: str):
+
+def get_log_files_status() -> list[dict]:
+    """Scans LOG_DIR and returns per-day ingestion progress for UI display."""
+    if not LOG_DIR.exists():
+        return []
+
+    state = load_state()
+    today_str = date.today().strftime("%Y-%m-%d")
+    results: list[dict] = []
+
+    for date_folder in sorted(LOG_DIR.iterdir(), reverse=True):
+        if not date_folder.is_dir():
+            continue
+        log_path = date_folder / "activity.log"
+        if not log_path.exists():
+            continue
+        date_str = date_folder.name
+        log_key = f"{date_str}/activity.log"
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                total_lines = sum(1 for _ in f)
+        except OSError:
+            total_lines = 0
+
+        processed_lines = int(state.get(log_key, 0) or 0)
+        remaining_lines = max(0, total_lines - processed_lines)
+        if total_lines == 0 or remaining_lines == 0:
+            status = "completed"
+        elif processed_lines > 0:
+            status = "partial"
+        else:
+            status = "pending"
+
+        results.append({
+            "date": date_str,
+            "log_key": log_key,
+            "total_lines": total_lines,
+            "processed_lines": min(processed_lines, total_lines),
+            "remaining_lines": remaining_lines,
+            "is_today": date_str == today_str,
+            "status": status,
+        })
+
+    return results
+
+
+def process_log_file(
+    date_str: str,
+    *,
+    model: str | None = None,
+    backend: str | None = None,
+    thinking_level: str | None = None,
+    lines_per_chunk: int | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[dict], None] | None = None,
+) -> dict:
     """
-    Reads a specific day's activity.log, chunks it, scrubs it, 
+    Reads a specific day's activity.log, chunks it, scrubs it,
     and feeds it to the Ingestor pipeline.
     """
+    def _emit_log(msg: str, level: str = "info", **extra) -> None:
+        log(msg, level)
+        if progress_callback:
+            try:
+                progress_callback({"message": msg, "level": level, **extra})
+            except Exception:
+                pass
+
+    chunk_size = int(lines_per_chunk) if lines_per_chunk and int(lines_per_chunk) > 0 else LINES_PER_CHUNK
     log_path = LOG_DIR / date_str / "activity.log"
     if not log_path.exists():
-        log(f"[Wrapper] Log file not found: {log_path}", "error")
-        return
+        _emit_log(f"[Wrapper] Log file not found: {log_path}", "error")
+        return {"status": "error", "chunks_processed": 0, "added": 0, "deleted": 0, "cost_usd": 0.0}
 
-    # Count total lines in a fast generator pass without loading into memory
     with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
         total_lines = sum(1 for _ in f)
 
     state = load_state()
     log_key = f"{date_str}/activity.log"
 
-    # Do not create a backup when this log has no unread lines.
     start_line = state.get(log_key, 0)
     if start_line >= total_lines:
-        log(f"[Wrapper] Skipping already processed log: {log_key}", "info")
-        return
+        _emit_log(f"[Wrapper] Skipping already processed log: {log_key}", "info")
+        return {"status": "skipped", "chunks_processed": 0, "added": 0, "deleted": 0, "cost_usd": 0.0}
 
     try:
         backup_database()
+        _emit_log(f"[Wrapper] Database backup created before {log_key}.", "success")
     except Exception as e:
-        log(f"[Wrapper] Failed to back up database before {log_path}: {e}", "error")
-        return
+        _emit_log(f"[Wrapper] Failed to back up database before {log_path}: {e}", "error")
+        return {"status": "error", "chunks_processed": 0, "added": 0, "deleted": 0, "cost_usd": 0.0}
 
-    log(f"[Wrapper] Starting ingestion for {log_key} at line {start_line} of {total_lines}", "info")
+    _emit_log(
+        f"[Wrapper] Starting ingestion for {log_key} at line {start_line} of {total_lines} (chunk={chunk_size})",
+        "info",
+        current_file=log_key,
+        current_line=start_line,
+        total_lines=total_lines,
+    )
+
+    chunks_processed = 0
+    total_added = 0
+    total_deleted = 0
+    total_cost = 0.0
 
     try:
-        with open(log_path, "r", encoding="utf-8") as f:
-            # Skip forward to the start line without loading into memory
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
             for _ in range(start_line):
                 next(f, None)
-            
+
             chunk = []
             current_line = start_line
-            
+
             for line in f:
+                if cancel_event and cancel_event.is_set():
+                    _emit_log(f"[Wrapper] Ingestion cancelled during {log_key}.", "warning")
+                    return {
+                        "status": "cancelled",
+                        "chunks_processed": chunks_processed,
+                        "added": total_added,
+                        "deleted": total_deleted,
+                        "cost_usd": round(total_cost, 6),
+                    }
+
                 chunk.append(line)
                 current_line += 1
-                
-                # When chunk limit is reached, process it
-                if len(chunk) >= LINES_PER_CHUNK:
-                    process_chunk(chunk, current_line, total_lines, log_key, state)
-                    chunk = []  # Reset for the next batch
-            
-            # Process any remaining lines at the end of the file
+
+                if len(chunk) >= chunk_size:
+                    stats = process_chunk(
+                        chunk,
+                        current_line,
+                        total_lines,
+                        log_key,
+                        state,
+                        model=model,
+                        backend=backend,
+                        thinking_level=thinking_level,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_callback,
+                    )
+                    if stats.get("cancelled"):
+                        return {
+                            "status": "cancelled",
+                            "chunks_processed": chunks_processed,
+                            "added": total_added,
+                            "deleted": total_deleted,
+                            "cost_usd": round(total_cost + stats.get("cost_usd", 0.0), 6),
+                        }
+                    chunks_processed += 1
+                    total_added += int(stats.get("added", 0))
+                    total_deleted += int(stats.get("deleted", 0))
+                    total_cost += float(stats.get("cost_usd", 0.0))
+                    chunk = []
+
             if chunk:
-                process_chunk(chunk, current_line, total_lines, log_key, state)
-                
+                if cancel_event and cancel_event.is_set():
+                    _emit_log(f"[Wrapper] Ingestion cancelled before final chunk of {log_key}.", "warning")
+                    return {
+                        "status": "cancelled",
+                        "chunks_processed": chunks_processed,
+                        "added": total_added,
+                        "deleted": total_deleted,
+                        "cost_usd": round(total_cost, 6),
+                    }
+                stats = process_chunk(
+                    chunk,
+                    current_line,
+                    total_lines,
+                    log_key,
+                    state,
+                    model=model,
+                    backend=backend,
+                    thinking_level=thinking_level,
+                    cancel_event=cancel_event,
+                    progress_callback=progress_callback,
+                )
+                if not stats.get("cancelled"):
+                    chunks_processed += 1
+                    total_added += int(stats.get("added", 0))
+                    total_deleted += int(stats.get("deleted", 0))
+                    total_cost += float(stats.get("cost_usd", 0.0))
+
     except Exception as e:
-        log(f"[Wrapper] Failed while processing {log_path}: {e}", "error")
+        _emit_log(f"[Wrapper] Failed while processing {log_path}: {e}", "error")
+        return {
+            "status": "error",
+            "error": str(e),
+            "chunks_processed": chunks_processed,
+            "added": total_added,
+            "deleted": total_deleted,
+            "cost_usd": round(total_cost, 6),
+        }
+
+    return {
+        "status": "completed",
+        "chunks_processed": chunks_processed,
+        "added": total_added,
+        "deleted": total_deleted,
+        "cost_usd": round(total_cost, 6),
+    }
 
 
-def process_chunk(chunk: list, current_line: int, total_lines: int, log_key: str, state: dict):
+def process_chunk(
+    chunk: list,
+    current_line: int,
+    total_lines: int,
+    log_key: str,
+    state: dict,
+    *,
+    model: str | None = None,
+    backend: str | None = None,
+    thinking_level: str | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[dict], None] | None = None,
+) -> dict:
     """Scrubs and processes a single text chunk, then saves state."""
     raw_text = "".join(chunk)
-    
-    # 1. Scrub passwords and secrets before LLM exposure
     scrubbed_text = scrub_text(raw_text)
-    
-    log(f"\n[Wrapper] Processing lines {current_line - len(chunk)} to {current_line} of {total_lines}...", "info")
-    
-    # 2. Feed to the two-pass Phase 1/Phase 2 pipeline
-    process_telemetry(scrubbed_text)
-    
-    # 3. Update persistent state ONLY after successful ingestion
+
+    msg = f"[Wrapper] Processing lines {current_line - len(chunk)} to {current_line} of {total_lines} ({log_key})..."
+    log(f"\n{msg}", "info")
+    if progress_callback:
+        try:
+            progress_callback({
+                "message": msg,
+                "level": "info",
+                "current_file": log_key,
+                "current_line": current_line,
+                "total_lines": total_lines,
+            })
+        except Exception:
+            pass
+
+    def _pipe_cb(m: str, lvl: str) -> None:
+        if progress_callback:
+            try:
+                progress_callback({"message": m, "level": lvl})
+            except Exception:
+                pass
+
+    stats = process_telemetry(
+        scrubbed_text,
+        model=model,
+        backend=backend,
+        thinking_level=thinking_level,
+        cancel_event=cancel_event,
+        progress_callback=_pipe_cb,
+    )
+
+    if stats.get("cancelled"):
+        return stats
+
     state[log_key] = current_line
     save_state(state)
-    log(f"[Wrapper] State saved. {log_key} is completed up to line {current_line}/{total_lines}.", "success")
+    done_msg = f"[Wrapper] State saved. {log_key} completed up to line {current_line}/{total_lines}."
+    log(done_msg, "success")
+    if progress_callback:
+        try:
+            progress_callback({
+                "message": done_msg,
+                "level": "success",
+                "current_file": log_key,
+                "current_line": current_line,
+                "total_lines": total_lines,
+                "chunk_stats": stats,
+            })
+        except Exception:
+            pass
+    return stats
 
-    
-def ingest_all_unprocessed_logs():
-    """Iterates through the moniter_data directory to process all dates except today."""
+
+def ingest_all_unprocessed_logs(
+    *,
+    include_today: bool = False,
+    model: str | None = None,
+    backend: str | None = None,
+    thinking_level: str | None = None,
+    lines_per_chunk: int | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[dict], None] | None = None,
+) -> dict:
+    """Iterates through the moniter_data directory to process all unprocessed dates."""
     if not LOG_DIR.exists():
-        log(f"[Wrapper] Log directory does not exist: {LOG_DIR}", "error")
-        return
+        msg = f"[Wrapper] Log directory does not exist: {LOG_DIR}"
+        log(msg, "error")
+        if progress_callback:
+            progress_callback({"message": msg, "level": "error"})
+        return {"status": "error", "chunks_processed": 0, "added": 0, "deleted": 0, "cost_usd": 0.0}
 
-    # Adjust the format string if your directories use a different format (e.g. "%Y%m%d")
     today_str = date.today().strftime("%Y-%m-%d")
-    log(f"[Wrapper] Starting ingestion for all unprocessed logs, skipping today's logs ({today_str}).", "info")
+    start_msg = (
+        f"[Wrapper] Starting ingestion for all unprocessed logs"
+        f"{' (including today)' if include_today else f' (skipping today {today_str})'}."
+    )
+    log(start_msg, "info")
+    if progress_callback:
+        progress_callback({"message": start_msg, "level": "info"})
+
+    total_chunks = 0
+    total_added = 0
+    total_deleted = 0
+    total_cost = 0.0
 
     for date_folder in sorted(LOG_DIR.iterdir()):
+        if cancel_event and cancel_event.is_set():
+            return {
+                "status": "cancelled",
+                "chunks_processed": total_chunks,
+                "added": total_added,
+                "deleted": total_deleted,
+                "cost_usd": round(total_cost, 6),
+            }
         if date_folder.is_dir():
             log(f"[Wrapper] Found log folder: {date_folder.name}", "debug")
             date_str = date_folder.name
-            if date_str == today_str:
+            if not include_today and date_str == today_str:
                 continue
-            process_log_file(date_str)
+            res = process_log_file(
+                date_str,
+                model=model,
+                backend=backend,
+                thinking_level=thinking_level,
+                lines_per_chunk=lines_per_chunk,
+                cancel_event=cancel_event,
+                progress_callback=progress_callback,
+            )
+            total_chunks += int(res.get("chunks_processed", 0))
+            total_added += int(res.get("added", 0))
+            total_deleted += int(res.get("deleted", 0))
+            total_cost += float(res.get("cost_usd", 0.0))
+            if res.get("status") == "cancelled":
+                return {
+                    "status": "cancelled",
+                    "chunks_processed": total_chunks,
+                    "added": total_added,
+                    "deleted": total_deleted,
+                    "cost_usd": round(total_cost, 6),
+                }
+
+    return {
+        "status": "completed",
+        "chunks_processed": total_chunks,
+        "added": total_added,
+        "deleted": total_deleted,
+        "cost_usd": round(total_cost, 6),
+    }
 
 
 if __name__ == "__main__":
-    # Example: Process a specific date directly
-    # process_log_file("2026-10-20")
-    
-    # Or, process all folders sequentially
     ingest_all_unprocessed_logs()

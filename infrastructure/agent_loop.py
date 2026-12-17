@@ -83,7 +83,8 @@ def save_agent_trace(
     status: str,
     iterations_used: int,
     total_cost: float,
-    trace_events: list
+    trace_events: list,
+    web_chat_id: str | None = None,
 ):
     """Saves a JSON log of the agent's turns and costs into local_chat_dir for Phase 5 analysis."""
     agent_type = AgentType.parse(agent_type)
@@ -104,6 +105,7 @@ def save_agent_trace(
         "total_cost_usd": round(total_cost, 6),
         "instructions": instructions,
         "dod": dod,
+        "web_chat_id": web_chat_id,
         "events": trace_events,
     }
     with open(trace_file, "w", encoding="utf-8") as f:
@@ -173,6 +175,7 @@ def _send_prompt_with_guards(
     remaining_thinking_seconds: float | None,
     thinking_level: str | None = None,
     backend: str | None = None,
+    chat_id: str | None = None,
 ) -> tuple[str, list, dict | float, float]:
     """
     Runs send_prompt in a daemon thread so active LLM thinking can be interrupted
@@ -214,6 +217,8 @@ def _send_prompt_with_guards(
                 kwargs["thinking_level"] = thinking_level
             if backend is not None and _accepts_kwarg("backend"):
                 kwargs["backend"] = backend
+            if chat_id is not None and _accepts_kwarg("chat_id"):
+                kwargs["chat_id"] = chat_id
             result_box["value"] = send_prompt(**kwargs)
         except BaseException as exc:
             result_box["error"] = exc
@@ -231,6 +236,8 @@ def _send_prompt_with_guards(
         elapsed = time.monotonic() - started_at
         if remaining_thinking_seconds is not None and elapsed >= remaining_thinking_seconds:
             call_cancel_event.set()
+            # Give the router a brief moment to click Stop / clean up the stalled turn
+            worker.join(timeout=2.5)
             raise AgentThinkingTimeoutError(f"Thinking time limit reached ({elapsed:.1f}s).")
 
     elapsed = time.monotonic() - started_at
@@ -393,6 +400,7 @@ def run_agent(
     cumulative_cost = 0.0
     past_iterations = 0
     current_iter = 0
+    web_chat_id: str | None = None
 
     def _abort_agent(abort_kind: str, error_msg: str, iter_num: int) -> dict:
         # Cascade cancellation to any active child agents spawned off this node
@@ -407,7 +415,8 @@ def run_agent(
         })
         save_agent_trace(
             chat_context_state, agent_id, agent_type, instructions,
-            dod, "failed", past_iterations + iter_num, cumulative_cost, past_events + trace_events
+            dod, "failed", past_iterations + iter_num, cumulative_cost, past_events + trace_events,
+            web_chat_id=web_chat_id,
         )
         save_global_trace(chat_context_state, final_status="failed")
 
@@ -451,40 +460,23 @@ def run_agent(
             reason = get_cancel_reason(agent_id) or "Cancelled by user."
             return _abort_agent("Cancel", f"[Error] Agent '{agent_id}' cancelled: {reason}", 0)
 
-        system_prompt = load_prompt(agent_type)
-
-        current_prompt = f"{system_prompt}\n\n"
-        current_prompt += "=== YOUR ASSIGNMENT ===\n"
-        current_prompt += f"<Instructions>{instructions}</Instructions>\n"
-        current_prompt += f"<Context>{context}</Context>\n"
-        if dod:
-            current_prompt += f"<DoD>{dod}</DoD>\n"
-        orchestration_mode = str(chat_context_state.get("orchestration_mode", "full")).lower()
-        if agent_type is AgentType.MAIN_ORCHESTRATOR and orchestration_mode == "half":
-            current_prompt += (
-                "\n[System Note] Half Orchestration mode is active: Sub-Orchestrators are disabled. "
-                "Delegate execution tasks directly to <SpawnAgent type=\"worker\"> agents.\n"
-            )
-        if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.QUICK_CHAT) and chat_context_state.get("request_chat_title"):
-            current_prompt += (
-                "\n[System Note] Because this is the start of a new session, include a "
-                "<ChatTitle>brief 2-5 word title</ChatTitle> tag in your first response "
-                "to name this conversation directory.\n"
-            )
-
         model_to_use = resolved_model
         thinking_level_to_use = resolved_thinking_level
 
         # -------------------------------------------------------------------------
-        # RESUME HISTORY LOGIC
+        # RESUME HISTORY LOGIC (reuse the same main orchestrator across follow-ups)
         # -------------------------------------------------------------------------
         chat_dir = Path(chat_context_state.get("local_chat_dir", ""))
         trace_file = chat_dir / f"{agent_id}_trace.json"
+        is_followup_session = False
 
         if trace_file.exists():
             try:
                 with open(trace_file, "r", encoding="utf-8") as f:
                     past_data = json.load(f)
+
+                if past_data.get("web_chat_id"):
+                    web_chat_id = str(past_data.get("web_chat_id")).strip() or None
 
                 try:
                     from google.genai import types
@@ -502,13 +494,51 @@ def run_agent(
                         chat_history.append(types.Content(role="user", parts=[types.Part.from_text(text=user_text)]))
                         chat_history.append(types.Content(role="model", parts=[types.Part.from_text(text=ev.get("llm_output", ""))]))
 
-                    if past_events:
-                        log(f"[Swarm] Resumed session with {len(past_events)} past turns for {agent_id}.", "system")
+                    if past_events or web_chat_id:
+                        is_followup_session = True
+                        log(
+                            f"[Swarm] Resuming same {agent_id} orchestrator "
+                            f"({len(past_events)} past turns, web_chat_id={web_chat_id}).",
+                            "system",
+                        )
 
                 except ImportError:
                     log("[Swarm] Could not import google.genai.types to reconstruct history.", "warning")
             except Exception as e:
                 log(f"[Swarm] Failed to load past chat history: {e}", "warning")
+
+        orchestration_mode = str(chat_context_state.get("orchestration_mode", "full")).lower()
+        if is_followup_session:
+            # Send a clean follow-up directly to the same orchestrator instead of re-booting a new one
+            current_prompt = "=== FOLLOW-UP FROM USER ===\n"
+            current_prompt += f"<Instructions>{instructions}</Instructions>\n"
+            current_prompt += f"<Context>{context}</Context>\n"
+            if dod:
+                current_prompt += f"<DoD>{dod}</DoD>\n"
+            if agent_type is AgentType.MAIN_ORCHESTRATOR and orchestration_mode == "half":
+                current_prompt += (
+                    "\n[System Note] Half Orchestration mode is active: Sub-Orchestrators are disabled. "
+                    "Delegate execution tasks directly to <SpawnAgent type=\"worker\"> agents.\n"
+                )
+        else:
+            system_prompt = load_prompt(agent_type)
+            current_prompt = f"{system_prompt}\n\n"
+            current_prompt += "=== YOUR ASSIGNMENT ===\n"
+            current_prompt += f"<Instructions>{instructions}</Instructions>\n"
+            current_prompt += f"<Context>{context}</Context>\n"
+            if dod:
+                current_prompt += f"<DoD>{dod}</DoD>\n"
+            if agent_type is AgentType.MAIN_ORCHESTRATOR and orchestration_mode == "half":
+                current_prompt += (
+                    "\n[System Note] Half Orchestration mode is active: Sub-Orchestrators are disabled. "
+                    "Delegate execution tasks directly to <SpawnAgent type=\"worker\"> agents.\n"
+                )
+            if agent_type in (AgentType.MAIN_ORCHESTRATOR, AgentType.QUICK_CHAT) and chat_context_state.get("request_chat_title"):
+                current_prompt += (
+                    "\n[System Note] Because this is the start of a new session, include a "
+                    "<ChatTitle>brief 2-5 word title</ChatTitle> tag in your first response "
+                    "to name this conversation directory.\n"
+                )
 
         # -------------------------------------------------------------------------
 
@@ -539,20 +569,50 @@ def run_agent(
             )
 
             turn_prompt_chars = len(current_prompt)
-            remaining_thinking = (
-                thinking_budget - thinking_time_used if thinking_budget is not None else None
-            )
             router_backend = chat_context_state.get("router_backend")
-            llm_output, chat_history, cost, turn_thinking_sec = _send_prompt_with_guards(
-                prompt_text=current_prompt,
-                model=model_to_use,
-                chat_history=chat_history,
-                google_search=True,
-                cancel_event=cancel_event,
-                remaining_thinking_seconds=remaining_thinking,
-                thinking_level=thinking_level_to_use,
-                backend=router_backend,
-            )
+            max_timeout_restarts = int(chat_context_state.get("max_thinking_timeout_restarts", 2))
+            timeout_restarts = 0
+
+            while True:
+                history_len_before = len(chat_history)
+                try:
+                    llm_output, chat_history, cost, turn_thinking_sec = _send_prompt_with_guards(
+                        prompt_text=current_prompt,
+                        model=model_to_use,
+                        chat_history=chat_history,
+                        google_search=True,
+                        cancel_event=cancel_event,
+                        remaining_thinking_seconds=thinking_budget,
+                        thinking_level=thinking_level_to_use,
+                        backend=router_backend,
+                        chat_id=web_chat_id,
+                    )
+                    break
+                except AgentThinkingTimeoutError:
+                    # Roll back the dangling user message appended before the stalled attempt
+                    if len(chat_history) > history_len_before:
+                        del chat_history[history_len_before:]
+                    timeout_restarts += 1
+                    if timeout_restarts > max_timeout_restarts:
+                        raise
+                    budget_label = f"{thinking_budget:.0f}s" if thinking_budget is not None else "limit"
+                    log(
+                        f"[{agent_type.value}:{agent_id}] Thinking timeout ({budget_label}) reached on "
+                        f"iteration {current_iter}. Stopped generation and restarting prompt "
+                        f"(retry {timeout_restarts}/{max_timeout_restarts})...",
+                        "warning",
+                    )
+                    ui_bridge.emit(
+                        "AGENT_UPDATED",
+                        {
+                            "agent_id": agent_id,
+                            "turn_id": turn_id,
+                            "status": "booting",
+                            "current_iteration": current_iter,
+                            "cost_usd": round(cumulative_cost, 4),
+                        },
+                    )
+
             thinking_time_used += turn_thinking_sec
 
             if cancel_event.is_set():
@@ -568,6 +628,8 @@ def run_agent(
             }
             if isinstance(cost, dict):
                 turn_cost = cost.get("total_cost", 0.0)
+                if cost.get("chat_id"):
+                    web_chat_id = str(cost["chat_id"]).strip() or web_chat_id
                 turn_tokens = {
                     "input_tokens": int(cost.get("input_tokens", 0) or 0),
                     "output_tokens": int(cost.get("output_tokens", 0) or 0),
@@ -723,7 +785,8 @@ def run_agent(
                 clean_final_output = (final_result or "").removeprefix("[STATUS_DONE]").strip()
                 save_agent_trace(
                     chat_context_state, agent_id, agent_type, instructions,
-                    dod, "success", past_iterations + current_iter, cumulative_cost, past_events + trace_events
+                    dod, "success", past_iterations + current_iter, cumulative_cost, past_events + trace_events,
+                    web_chat_id=web_chat_id,
                 )
                 save_global_trace(chat_context_state, final_status="success")
                 ui_bridge.emit(
@@ -756,7 +819,8 @@ def run_agent(
 
         save_agent_trace(
             chat_context_state, agent_id, agent_type, instructions,
-            dod, "failed", past_iterations + max_iters, cumulative_cost, past_events + trace_events
+            dod, "failed", past_iterations + max_iters, cumulative_cost, past_events + trace_events,
+            web_chat_id=web_chat_id,
         )
         save_global_trace(chat_context_state, final_status="failed")
         ui_bridge.emit(
@@ -797,8 +861,11 @@ def run_agent(
             current_iter,
         )
     finally:
-        try:
-            close_session(chat_history=chat_history)
-        except Exception as exc:
-            log(f"[Swarm] Failed to close web session tab for {agent_id}: {exc}", "debug")
+        # Keep the main orchestrator's AI Studio tab alive for instant follow-up turns;
+        # close worker/sub-orchestrator tabs after autosave delay.
+        if agent_id != "main":
+            try:
+                close_session(chat_history=chat_history)
+            except Exception as exc:
+                log(f"[Swarm] Failed to close web session tab for {agent_id}: {exc}", "debug")
         unregister_agent(agent_id)

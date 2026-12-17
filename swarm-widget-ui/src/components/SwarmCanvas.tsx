@@ -15,7 +15,7 @@ import {
   getViewportForBounds,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { Maximize, Minimize2, Maximize2, Network, Sparkles } from 'lucide-react';
+import { Maximize, Minimize2, Maximize2, Network, RotateCcw, Sparkles } from 'lucide-react';
 import { AgentNodeData, ChatTurn } from '../types/swarm';
 import { AgentNodeCard, AgentFlowNodeData } from './AgentNodeCard';
 
@@ -26,8 +26,10 @@ interface SwarmCanvasProps {
   agents: AgentNodeData[];
   selectedAgentId: string | null;
   cancellingAgentIds: Set<string>;
+  isAnyRunning?: boolean;
   onSelectAgent: (agentId: string) => void;
   onCancelAgent: (agentId: string) => void;
+  onRetryTurn?: (turn: ChatTurn) => void;
   onOpenFeedback: () => void;
   hasAnalyzerReport: boolean;
 }
@@ -113,8 +115,10 @@ const SwarmCanvasInner: React.FC<SwarmCanvasProps> = ({
   agents,
   selectedAgentId,
   cancellingAgentIds,
+  isAnyRunning = false,
   onSelectAgent,
   onCancelAgent,
+  onRetryTurn,
   onOpenFeedback,
   hasAnalyzerReport,
 }) => {
@@ -376,6 +380,27 @@ const SwarmCanvasInner: React.FC<SwarmCanvasProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {(() => {
+              const activeTurn = turns.find((t) => t.turn_id === resolvedTurnId);
+              const mainNode = turnAgents.find((a) => a.agent_id === 'main' || a.type === 'Main');
+              const activeTurnFailed =
+                activeTurn &&
+                activeTurn.status !== 'running' &&
+                (activeTurn.status === 'failed' || mainNode?.status === 'failed');
+              if (!activeTurnFailed || !onRetryTurn) return null;
+              return (
+                <button
+                  type="button"
+                  disabled={isAnyRunning}
+                  onClick={() => onRetryTurn(activeTurn)}
+                  title="Retry failed main orchestrator prompt"
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:border-rose-500/70 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              );
+            })()}
             {!isEmpty && (
               <>
                 <button

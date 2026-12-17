@@ -13,6 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { AgentIterationEvent, AgentNodeData, CommandEvent } from '../types/swarm';
+import { formatDuration } from '../utils/formatDuration';
 
 interface ThinkingTreeProps {
   agents: AgentNodeData[];
@@ -25,6 +26,9 @@ interface ThinkingTreeProps {
 function cleanXmlPreview(raw: string): string {
   if (!raw) return '';
   return raw
+    .replace(/\]\]\]\]><!\[CDATA\[>/g, ']]>')
+    .replace(/<!\[CDATA\[/g, '')
+    .replace(/\]\]>/g, '')
     .replace(/<\/?[A-Z][A-Za-z0-9_]*(\s+[a-zA-Z0-9_-]+="[^"]*")*\s*\/?>/g, ' ')
     .replace(/^\[STATUS_DONE\]\s*/i, '')
     .replace(/\s+/g, ' ')
@@ -181,7 +185,7 @@ const AgentBranch: React.FC<AgentBranchProps> = ({
                           </span>
                         </div>
                         <span className="shrink-0 font-mono text-[10px] text-zinc-600">
-                          {iter.thinking_sec}s
+                          {formatDuration(iter.thinking_sec)}
                         </span>
                       </button>
 
@@ -369,7 +373,7 @@ export const ThinkingTree: React.FC<ThinkingTreeProps> = ({
         {durationSec !== undefined && !isRunning && (
           <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-zinc-500">
             <Clock className="h-3 w-3" />
-            {durationSec}s
+            {formatDuration(durationSec)}
           </span>
         )}
         {totalCost > 0 && (

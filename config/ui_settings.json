@@ -1,0 +1,25 @@
+{
+  "orchestration_mode": "quick",
+  "router_backend": "web",
+  "thinking_levels": {
+    "quick_chat": "Low",
+    "main_orchestrator": "Medium",
+    "sub_orchestrator": "Medium",
+    "worker": "Low",
+    "web_mcp": "Medium"
+  },
+  "agent_models": {
+    "quick_chat": "gemini-4-hydrogen",
+    "main_orchestrator": "gemini-4-hydrogen",
+    "sub_orchestrator": "gemini-4-hydrogen",
+    "worker": "gemini-4-hydrogen",
+    "web_mcp": "gemini-4-hydrogen"
+  },
+  "workspace_root": "/Users/davidthele",
+  "analyzer": {
+    "orchestrator_model": "gemini-4-hydrogen",
+    "orchestrator_thinking_level": "High",
+    "subagent_model": "gemini-3.5-flash-lite",
+    "subagent_thinking_level": "Low"
+  }
+}

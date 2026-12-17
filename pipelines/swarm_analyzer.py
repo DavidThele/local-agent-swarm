@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -11,6 +12,7 @@ from pipelines.performance_analyzer import snapshot_prompt_history
 from runtime import (
     ANALYZER_ORCHESTRATOR_MODEL as ORCHESTRATOR_MODEL,
     ANALYZER_SUBAGENT_MODEL as SUBAGENT_MODEL,
+    DEFAULT_PROMPT_ROUTER_BACKEND,
     GLOBAL_ROOT,
     REPO_ROOT,
 )
@@ -422,14 +424,102 @@ def _extract_subagent_report_fields(subagent_name: str, raw_output: str) -> dict
     }
 
 
-def _run_subagent(subagent_name: str, prompt_text: str) -> dict:
-    log(f"[SwarmAnalyzer] Running subagent '{subagent_name}' ({SUBAGENT_MODEL})...", "info")
+def _compute_session_analytics(traces: list[dict]) -> dict:
+    """Computes per-agent cost, token, and thinking-time breakdowns for UI pie charts."""
+    by_agent: list[dict] = []
+    total_cost = 0.0
+    total_tokens = 0
+    total_thinking_sec = 0.0
+    total_iterations = 0
+
+    for t in traces:
+        aid = str(t.get("agent_id", "unknown"))
+        atype = str(t.get("agent_type", "worker"))
+        events = t.get("events", []) or []
+
+        cost_usd = round(float(t.get("total_cost_usd", 0.0) or 0.0), 6)
+        in_tok = sum(int(ev.get("input_tokens", 0) or 0) for ev in events)
+        out_tok = sum(int(ev.get("output_tokens", 0) or 0) for ev in events)
+        think_tok = sum(int(ev.get("thinking_tokens", 0) or 0) for ev in events)
+        agent_total_tok = sum(int(ev.get("total_tokens", 0) or 0) for ev in events)
+        if agent_total_tok == 0:
+            agent_total_tok = in_tok + out_tok + think_tok
+
+        thinking_sec = round(
+            sum(
+                float(ev.get("turn_thinking_sec", 0.0) or 0.0)
+                for ev in events
+            ),
+            2,
+        )
+        if thinking_sec == 0.0:
+            # Fallback for aborted traces that only recorded thinking_time_used_sec
+            thinking_sec = round(
+                max(
+                    (float(ev.get("thinking_time_used_sec", 0.0) or 0.0) for ev in events),
+                    default=0.0,
+                ),
+                2,
+            )
+
+        iters = int(t.get("iterations_used", len(events)) or 0)
+        total_cost += cost_usd
+        total_tokens += agent_total_tok
+        total_thinking_sec += thinking_sec
+        total_iterations += iters
+
+        by_agent.append({
+            "agent_id": aid,
+            "agent_type": atype,
+            "cost_usd": cost_usd,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "thinking_tokens": think_tok,
+            "total_tokens": agent_total_tok,
+            "thinking_sec": thinking_sec,
+            "iterations": iters,
+        })
+
+    return {
+        "by_agent": by_agent,
+        "totals": {
+            "cost_usd": round(total_cost, 6),
+            "total_tokens": total_tokens,
+            "thinking_sec": round(total_thinking_sec, 2),
+            "agent_count": len(by_agent),
+            "total_iterations": total_iterations,
+        },
+    }
+
+
+def _run_subagent(
+    subagent_name: str,
+    prompt_text: str,
+    backend: str | None = None,
+    model: str | None = None,
+    thinking_level: str | None = None,
+) -> dict:
+    resolved_model = (model or "").strip() or SUBAGENT_MODEL
+    resolved_thinking = (thinking_level or "").strip() or None
+    if resolved_thinking and resolved_thinking.lower() == "default":
+        resolved_thinking = None
+
+    log(
+        f"[SwarmAnalyzer] Running subagent '{subagent_name}' "
+        f"({resolved_model}, thinking={resolved_thinking or 'default'}, backend={backend or 'default'})...",
+        "info",
+    )
     try:
-        llm_output, _, cost = send_prompt(prompt_text=prompt_text, model=SUBAGENT_MODEL)
+        llm_output, _, cost = send_prompt(
+            prompt_text=prompt_text,
+            model=resolved_model,
+            thinking_level=resolved_thinking,
+            backend=backend,
+        )
         sub_cost = float(cost.get("total_cost", 0.0)) if isinstance(cost, dict) else 0.0
         parsed = _extract_subagent_report_fields(subagent_name, llm_output)
         parsed["cost_usd"] = round(sub_cost, 6)
-        parsed["model"] = SUBAGENT_MODEL
+        parsed["model"] = resolved_model
         parsed["status"] = "completed"
         return parsed
     except Exception as exc:
@@ -443,7 +533,7 @@ def _run_subagent(subagent_name: str, prompt_text: str) -> dict:
             "rationale": "",
             "raw": "",
             "cost_usd": 0.0,
-            "model": SUBAGENT_MODEL,
+            "model": resolved_model,
         }
 
 
@@ -533,6 +623,7 @@ def _build_subagent_prompts(
     role_prompts_xml: str,
     existing_skills: list[str],
     cleaned_feedback: str,
+    active_subagents: tuple[str, ...] = ANALYZER_SUBAGENTS,
 ) -> dict[str, str]:
     skills_str = ", ".join(existing_skills) if existing_skills else "None"
     feedback_xml = (
@@ -543,7 +634,7 @@ def _build_subagent_prompts(
     debug_logs_block = f"{debug_logs_xml}\n\n" if debug_logs_xml else ""
 
     prompts: dict[str, str] = {}
-    for name in ANALYZER_SUBAGENTS:
+    for name in active_subagents:
         sys_prompt = load_subagent_prompt(name)
         if name == "token_optimizer":
             body = (
@@ -591,9 +682,12 @@ def _build_subagent_prompts(
     return prompts
 
 
-def _format_subagent_feedback_xml(subagent_reports: dict[str, dict]) -> str:
+def _format_subagent_feedback_xml(
+    subagent_reports: dict[str, dict],
+    active_subagents: tuple[str, ...] = ANALYZER_SUBAGENTS,
+) -> str:
     blocks = []
-    for name in ANALYZER_SUBAGENTS:
+    for name in active_subagents:
         rep = subagent_reports.get(name, {})
         findings = rep.get("findings") or "None"
         proposals = rep.get("proposals") or "None"
@@ -608,9 +702,35 @@ def _format_subagent_feedback_xml(subagent_reports: dict[str, dict]) -> str:
     return "\n\n".join(blocks)
 
 
-def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
+def analyze_session(
+    chat_id_or_path: str,
+    user_feedback: str = "",
+    router_backend: str | None = None,
+    orchestrator_model: str | None = None,
+    orchestrator_thinking_level: str | None = None,
+    subagent_model: str | None = None,
+    subagent_thinking_level: str | None = None,
+) -> dict:
     # Capture EOF before SwarmAnalyzer writes its own diagnostic lines
     analyzer_start_offset = get_debug_log_offset()
+
+    effective_backend = (
+        router_backend
+        if router_backend is not None and router_backend.strip()
+        else os.environ.get("PROMPT_ROUTER_BACKEND", DEFAULT_PROMPT_ROUTER_BACKEND)
+    ).strip().lower()
+    if effective_backend not in ("api", "web"):
+        effective_backend = DEFAULT_PROMPT_ROUTER_BACKEND
+
+    resolved_orch_model = (orchestrator_model or "").strip() or ORCHESTRATOR_MODEL
+    resolved_orch_thinking = (orchestrator_thinking_level or "").strip() or None
+    if resolved_orch_thinking and resolved_orch_thinking.lower() == "default":
+        resolved_orch_thinking = None
+
+    resolved_sub_model = (subagent_model or "").strip() or SUBAGENT_MODEL
+    resolved_sub_thinking = (subagent_thinking_level or "").strip() or None
+    if resolved_sub_thinking and resolved_sub_thinking.lower() == "default":
+        resolved_sub_thinking = None
 
     candidate_path = Path(chat_id_or_path).expanduser()
     if candidate_path.exists() and candidate_path.is_dir():
@@ -618,11 +738,17 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
     else:
         chat_dir = GLOBAL_ROOT / "chats" / chat_id_or_path
 
-    log(f"\n[SwarmAnalyzer] Loading traces and building specialized digests for {chat_dir}...", "info")
+    log(
+        f"\n[SwarmAnalyzer] Loading traces and building specialized digests for {chat_dir} "
+        f"(backend={effective_backend})...",
+        "info",
+    )
     traces = _load_session_traces(chat_dir)
     if not traces:
         log("[SwarmAnalyzer] No agent traces found in session directory. Skipping.", "warning")
         return {"status": "skipped", "reason": "no_artifacts"}
+
+    analytics = _compute_session_analytics(traces)
 
     debug_log_chunks = _load_debug_log_chunks(chat_dir, fallback_end_offset=analyzer_start_offset)
     debug_logs_xml = _format_debug_logs_xml(debug_log_chunks)
@@ -660,7 +786,14 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
 
     cleaned_feedback = (user_feedback or "").strip()
 
-    # 1. Run all specialist subagents in parallel on GEMINI_3_5_FLASH_LITE
+    # Skip token/cost optimizer when Web mode ($0) is selected
+    if effective_backend == "web":
+        active_subagents = tuple(name for name in ANALYZER_SUBAGENTS if name != "token_optimizer")
+        log("[SwarmAnalyzer] Skipping 'token_optimizer' (Web backend selected = $0 cost).", "info")
+    else:
+        active_subagents = ANALYZER_SUBAGENTS
+
+    # 1. Run specialist subagents in parallel on GEMINI_3_5_FLASH_LITE
     subagent_prompts = _build_subagent_prompts(
         session_header=session_header,
         base_digest=base_digest,
@@ -671,12 +804,20 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         role_prompts_xml=role_prompts_xml,
         existing_skills=existing_skills,
         cleaned_feedback=cleaned_feedback,
+        active_subagents=active_subagents,
     )
 
     subagent_reports: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=len(ANALYZER_SUBAGENTS)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, len(active_subagents))) as pool:
         future_map = {
-            pool.submit(_run_subagent, name, prompt): name
+            pool.submit(
+                _run_subagent,
+                name,
+                prompt,
+                effective_backend,
+                resolved_sub_model,
+                resolved_sub_thinking,
+            ): name
             for name, prompt in subagent_prompts.items()
         }
         for future in as_completed(future_map):
@@ -691,7 +832,9 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         json.dumps(
             {
                 "timestamp": datetime.now().isoformat(),
-                "subagent_model": SUBAGENT_MODEL,
+                "router_backend": effective_backend,
+                "subagent_model": resolved_sub_model,
+                "subagent_thinking_level": resolved_sub_thinking,
                 "total_subagents_cost_usd": round(subagents_total_cost, 6),
                 "reports": subagent_reports,
             },
@@ -700,7 +843,7 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         encoding="utf-8",
     )
 
-    # 2. Feed all subagent reports into the Analyzer Orchestrator on GEMINI_4_HYDROGEN
+    # 2. Feed all subagent reports into the Analyzer Orchestrator
     feedback_block = ""
     if cleaned_feedback:
         feedback_block = (
@@ -711,7 +854,7 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         )
 
     orchestrator_sys_prompt = load_optimizer_prompt()
-    subagent_feedback_xml = _format_subagent_feedback_xml(subagent_reports)
+    subagent_feedback_xml = _format_subagent_feedback_xml(subagent_reports, active_subagents)
     debug_logs_block = f"{debug_logs_xml}\n\n" if debug_logs_xml else ""
 
     full_prompt = (
@@ -729,8 +872,17 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
 
     (chat_dir / "optimizer_prompt.txt").write_text(full_prompt, encoding="utf-8")
 
-    log(f"[SwarmAnalyzer] Running Analyzer Orchestrator ({ORCHESTRATOR_MODEL})...", "info")
-    llm_output, _, orch_cost_info = send_prompt(prompt_text=full_prompt, model=ORCHESTRATOR_MODEL)
+    log(
+        f"[SwarmAnalyzer] Running Analyzer Orchestrator ({resolved_orch_model}, "
+        f"thinking={resolved_orch_thinking or 'default'}, backend={effective_backend})...",
+        "info",
+    )
+    llm_output, _, orch_cost_info = send_prompt(
+        prompt_text=full_prompt,
+        model=resolved_orch_model,
+        thinking_level=resolved_orch_thinking,
+        backend=effective_backend,
+    )
     orchestrator_cost = (
         float(orch_cost_info.get("total_cost", 0.0))
         if isinstance(orch_cost_info, dict)
@@ -863,6 +1015,8 @@ def analyze_session(chat_id_or_path: str, user_feedback: str = "") -> dict:
         "cost_usd": total_cost,
         "cost_breakdown": cost_breakdown,
         "subagent_reports": subagent_reports,
+        "analytics": analytics,
+        "router_backend": effective_backend,
         "user_feedback": cleaned_feedback,
         "report": report_summary,
         "cost": total_cost,

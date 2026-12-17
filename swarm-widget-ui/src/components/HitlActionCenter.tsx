@@ -45,7 +45,7 @@ export const HitlActionCenter: React.FC<HitlActionCenterProps> = ({ blocker, onR
         <div className="mt-2.5">
           {blocker.command_preview && (
             <pre className="overflow-x-auto rounded-lg border border-zinc-800 bg-[#0B0B0E] p-2.5 font-mono text-[11px] text-zinc-300">
-              $ {blocker.command_preview}
+              $ {blocker.command_preview.replace(/\]\]\]\]><!\[CDATA\[>/g, ']]>').replace(/<!\[CDATA\[/g, '').replace(/\]\]>/g, '')}
             </pre>
           )}
           <div className="mt-3 flex items-center gap-2">

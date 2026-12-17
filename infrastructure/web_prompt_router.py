@@ -641,6 +641,7 @@ class WebPromptRouter:
         # Case 1: Existing session with a live tab
         if session is not None and session.page is not None and not session.page.is_closed():
             page = session.page
+            self._sessions_by_history_id[history_key] = session
             # Refresh saved chat_id/url in case AI Studio updated the URL
             live_id = _extract_chat_id(page.url)
             if live_id:
@@ -710,7 +711,10 @@ class WebPromptRouter:
             if await run_btn.count() > 0:
                 aria_disabled = await run_btn.get_attribute("aria-disabled")
                 if aria_disabled != "true":
-                    await run_btn.click(timeout=2000)
+                    try:
+                        await run_btn.evaluate("(el) => el.click()")
+                    except Exception:
+                        await run_btn.click(timeout=2000)
         except Exception:
             pass
 

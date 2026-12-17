@@ -3,11 +3,14 @@ import {
   AgentModelsConfig,
   AgentNodeData,
   AnalyzerReport,
+  AnalyzerSettingsConfig,
   ChatTurn,
   CommandEvent,
   DEFAULT_AGENT_MODELS,
   DEFAULT_AVAILABLE_MODELS,
   DEFAULT_THINKING_LEVELS,
+  IngestorConfig,
+  IngestorStatusResponse,
   ModelOption,
   OrchestrationMode,
   RouterBackend,
@@ -57,12 +60,23 @@ export interface ISwarmBridge {
     workspace_root: string;
     chroma_status: 'Connected' | 'Indexing' | 'Offline';
     connected_tools: string[];
+    default_orchestration_mode?: OrchestrationMode;
     default_router_backend?: RouterBackend;
     chrome_headless?: boolean;
     default_thinking_levels?: Partial<ThinkingLevelsConfig>;
     default_agent_models?: Partial<AgentModelsConfig>;
+    default_analyzer_config?: Partial<AnalyzerSettingsConfig>;
     available_models?: ModelOption[];
   }>;
+  saveSettings(settings: {
+    workspace_root?: string;
+    orchestration_mode?: OrchestrationMode;
+    router_backend?: RouterBackend;
+    chrome_headless?: boolean;
+    thinking_levels?: ThinkingLevelsConfig;
+    agent_models?: AgentModelsConfig;
+    analyzer?: AnalyzerSettingsConfig;
+  }): Promise<void>;
   setChromeHeadless(headless: boolean): Promise<{ chrome_headless: boolean }>;
   setWorkspace(workspaceRoot: string): Promise<{ workspace_root: string }>;
   pickWorkspace(): Promise<{ cancelled: boolean; workspace_root: string }>;
@@ -84,13 +98,31 @@ export interface ISwarmBridge {
     attachments: string[],
     options?: DeployOptions
   ): Promise<{ chat_id: string; turn_id?: string }>;
-  runAnalyzer(chatId: string, userFeedback: string): Promise<AnalyzerReport>;
+  runAnalyzer(
+    chatId: string,
+    userFeedback: string,
+    routerBackend?: RouterBackend,
+    analyzerConfig?: AnalyzerSettingsConfig
+  ): Promise<AnalyzerReport>;
   resolveHitl(
     blockerId: string,
     agentId: string,
     resolution: { action: 'approve' | 'deny' | 'answer' | 'resume'; value?: string }
   ): Promise<void>;
   cancelAgent(agentId: string, reason?: string): Promise<{ cancelled_agent_ids: string[] }>;
+  getIngestorStatus(): Promise<IngestorStatusResponse>;
+  saveIngestorConfig(config: Partial<IngestorConfig>): Promise<{ status: string; config: IngestorConfig }>;
+  runIngestor(payload: {
+    action: 'all' | 'date' | 'raw';
+    date_str?: string;
+    raw_text?: string;
+    backend?: RouterBackend;
+    model?: string;
+    thinking_level?: string;
+    lines_per_chunk?: number;
+    include_today?: boolean;
+  }): Promise<IngestorStatusResponse>;
+  stopIngestor(): Promise<IngestorStatusResponse>;
 }
 
 class LiveSwarmBridge implements ISwarmBridge {
@@ -164,6 +196,22 @@ class LiveSwarmBridge implements ISwarmBridge {
   async fetchConfig() {
     const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/config`);
     return res.json();
+  }
+
+  async saveSettings(settings: {
+    workspace_root?: string;
+    orchestration_mode?: OrchestrationMode;
+    router_backend?: RouterBackend;
+    chrome_headless?: boolean;
+    thinking_levels?: ThinkingLevelsConfig;
+    agent_models?: AgentModelsConfig;
+    analyzer?: AnalyzerSettingsConfig;
+  }): Promise<void> {
+    await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/config/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    }).catch(() => {});
   }
 
   async setChromeHeadless(headless: boolean) {
@@ -267,13 +315,23 @@ class LiveSwarmBridge implements ISwarmBridge {
     return res.json();
   }
 
-  async runAnalyzer(chatId: string, userFeedback: string): Promise<AnalyzerReport> {
+  async runAnalyzer(
+    chatId: string,
+    userFeedback: string,
+    routerBackend?: RouterBackend,
+    analyzerConfig?: AnalyzerSettingsConfig
+  ): Promise<AnalyzerReport> {
     const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/swarm/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
         user_feedback: userFeedback,
+        router_backend: routerBackend,
+        orchestrator_model: analyzerConfig?.orchestrator_model,
+        orchestrator_thinking_level: analyzerConfig?.orchestrator_thinking_level,
+        subagent_model: analyzerConfig?.subagent_model,
+        subagent_thinking_level: analyzerConfig?.subagent_thinking_level,
       }),
     });
     if (!res.ok) {
@@ -317,6 +375,54 @@ class LiveSwarmBridge implements ISwarmBridge {
       const err = await res.json().catch(() => ({ detail: 'Cancel request failed' }));
       throw new Error(err.detail || 'Cancel request failed');
     }
+    return res.json();
+  }
+
+  async getIngestorStatus(): Promise<IngestorStatusResponse> {
+    const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/ingestor/status`);
+    if (!res.ok) throw new Error('Failed to load ingestor status');
+    return res.json();
+  }
+
+  async saveIngestorConfig(
+    config: Partial<IngestorConfig>
+  ): Promise<{ status: string; config: IngestorConfig }> {
+    const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/ingestor/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    });
+    if (!res.ok) throw new Error('Failed to save ingestor config');
+    return res.json();
+  }
+
+  async runIngestor(payload: {
+    action: 'all' | 'date' | 'raw';
+    date_str?: string;
+    raw_text?: string;
+    backend?: RouterBackend;
+    model?: string;
+    thinking_level?: string;
+    lines_per_chunk?: number;
+    include_today?: boolean;
+  }): Promise<IngestorStatusResponse> {
+    const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/ingestor/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to start ingestor' }));
+      throw new Error(err.detail || 'Failed to start ingestor');
+    }
+    return res.json();
+  }
+
+  async stopIngestor(): Promise<IngestorStatusResponse> {
+    const res = await fetch(`${BACKEND_CONFIG.REST_BASE_URL}/ingestor/stop`, {
+      method: 'POST',
+    });
+    if (!res.ok) throw new Error('Failed to stop ingestor');
     return res.json();
   }
 }
@@ -387,6 +493,10 @@ class MockSwarmBridge implements ISwarmBridge {
 
   async setChromeHeadless(headless: boolean) {
     return { chrome_headless: headless };
+  }
+
+  async saveSettings(): Promise<void> {
+    return;
   }
 
   async setWorkspace(workspaceRoot: string) {
@@ -779,7 +889,11 @@ class MockSwarmBridge implements ISwarmBridge {
     return Promise.resolve({ chat_id: chatId, turn_id: turnId });
   }
 
-  async runAnalyzer(chatId: string, userFeedback: string): Promise<AnalyzerReport> {
+  async runAnalyzer(
+    chatId: string,
+    userFeedback: string,
+    _routerBackend?: RouterBackend
+  ): Promise<AnalyzerReport> {
     await new Promise((r) => setTimeout(r, 700));
     const report: AnalyzerReport = {
       chat_id: chatId || 'chat_live',
@@ -824,6 +938,58 @@ class MockSwarmBridge implements ISwarmBridge {
     });
     this.emit({ type: 'SESSION_UPDATED', payload: { overall_status: 'Failed' } });
     return { cancelled_agent_ids: [agentId] };
+  }
+
+  async getIngestorStatus(): Promise<IngestorStatusResponse> {
+    return {
+      running: false,
+      status: 'idle',
+      action: null,
+      current_file: null,
+      current_line: 0,
+      total_lines: 0,
+      chunks_processed: 0,
+      added: 0,
+      deleted: 0,
+      cost_usd: 0,
+      started_at: null,
+      duration_sec: 0,
+      error: null,
+      logs: [],
+      config: {
+        backend: 'web',
+        model: 'gemini-3.5-flash-lite',
+        thinking_level: 'Default',
+        lines_per_chunk: 150,
+        include_today: false,
+      },
+      files: [],
+      log_dir: '~/.agents/logs/moniter_data',
+      db_dir: '~/.agents/db',
+    };
+  }
+
+  async saveIngestorConfig(
+    config: Partial<IngestorConfig>
+  ): Promise<{ status: string; config: IngestorConfig }> {
+    return {
+      status: 'saved',
+      config: {
+        backend: config.backend || 'web',
+        model: config.model || 'gemini-3.5-flash-lite',
+        thinking_level: config.thinking_level || 'Default',
+        lines_per_chunk: config.lines_per_chunk || 150,
+        include_today: Boolean(config.include_today),
+      },
+    };
+  }
+
+  async runIngestor(): Promise<IngestorStatusResponse> {
+    return this.getIngestorStatus();
+  }
+
+  async stopIngestor(): Promise<IngestorStatusResponse> {
+    return this.getIngestorStatus();
   }
 }
 
